@@ -1,0 +1,63 @@
+amazon:
+  - AMAZON
+  - AMZN
+
+clothing:
+  - PRIMARK
+  - H&M
+  - H & M
+  - ZARA
+  - NEXT
+  - UNIQLO
+  - ASOS
+  - TKMAXX
+  - TK MAXX
+  - RIVER ISLAND
+  - NEW LOOK
+  - GAP
+  - MANGO
+  - SUPERDRY
+  - CHARLES TYRWHITT
+  - REISS
+  - COS
+  - LEVI
+  - NIKE
+  - ADIDAS
+  - TIMBERLAND
+  - MOSS BROS
+  - SUIT DIRECT
+
+electronics:
+  - CURRYS
+  - CURRY PC
+  - APPLE STORE
+  - APPLE RETAIL
+  - SAMSUNG
+  - CEX
+
+general_retail:
+  - JOHN LEWIS
+  - IKEA
+  - WILKO
+  - B&Q
+  - HOMEBASE
+  - SCREWFIX
+  - TOOLSTATION
+  - ARGOS
+  - WHSMITH
+  - W H SMITH
+  - EBAY
+  - ETSY
+  - DECATHLON
+  - SPORTS DIRECT
+  - HALFORDS
+  - DUNELM
+  - THE RANGE
+  - HOME BARGAINS
+  - POUNDLAND
+  - B&M
+  - ROBERT DYAS
+  - HOBBYCRAFT
+  - WATERSTONES
+  - RYMAN
+  - SNAPPY SNAPS

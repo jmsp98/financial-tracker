@@ -1,0 +1,52 @@
+tesco:
+  - TESCO
+  - TESCO STORES
+  - TESCO EXPRESS
+
+sainsburys:
+  - SAINSBURY
+  - SAINSBURYS
+  - SAINSBURY'S
+
+aldi:
+  - ALDI
+
+lidl:
+  - LIDL
+
+morrisons:
+  - MORRISONS
+  - WM MORRISONS
+
+asda:
+  - ASDA
+
+waitrose:
+  - WAITROSE
+
+ms_food:
+  - M&S FOOD
+  - MARKS SPENCER FOOD
+  - M&S SIMPLY FOOD
+  - MARKS&SPENCER
+  - MARKS & SPENCER
+  - MARKS SPENCER
+  - M&S
+  - M & S
+
+coop:
+  - CO-OP
+  - COOP
+
+londis:
+  - LONDIS
+
+other_supermarket:
+  - ICELAND
+  - OCADO
+  - BUDGENS
+  - SPAR
+  - NISA
+  - PREMIER STORES
+  - WHOLE FOODS
+  - WHOLEFOODS

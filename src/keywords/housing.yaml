@@ -1,0 +1,19 @@
+rent:
+  - RENT
+  - LETTINGS
+
+mortgage:
+  - MORTGAGE
+  - NATIONWIDE MORTGAGE
+  - HALIFAX MORTGAGE
+  - BARCLAYS MORTGAGE
+
+council_tax:
+  - COUNCIL TAX
+
+home_insurance:
+  - HOME INSURANCE
+  - BUILDING INSURANCE
+  - CONTENTS INSURANCE
+
+other_housing: []

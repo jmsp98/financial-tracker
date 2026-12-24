@@ -9,7 +9,6 @@ import logging
 from datetime import datetime
 from typing import List, Dict, Any
 
-from .pure_ml_categorizer import PureMLCategorizer
 from .config import config
 
 logger = logging.getLogger(__name__)
@@ -38,9 +37,15 @@ class UserFeedbackManager:
             
             # Add new corrections with hierarchical support
             for correction in corrections:
+                new_description = correction.get('description', '')
+                
+                # Remove any prior entry with the same original_description (deduplication)
+                feedback_data = [entry for entry in feedback_data 
+                                if entry.get('original_description', '') != new_description]
+                
                 feedback_entry = {
                     'timestamp': datetime.now().isoformat(),
-                    'original_description': correction.get('description', ''),
+                    'original_description': new_description,
                     'original_category': correction.get('original_category', 'other'),
                     'original_subcategory': correction.get('original_subcategory', 'unknown'),
                     'corrected_category': correction.get('new_category', ''),
@@ -54,7 +59,7 @@ class UserFeedbackManager:
             # Save updated feedback
             os.makedirs(os.path.dirname(self.feedback_file), exist_ok=True)
             with open(self.feedback_file, 'w') as f:
-                json.dump(feedback_data, f, indent=2)
+                json.dump(feedback_data, f, indent=2, default=str)  # Add default=str to handle datetime objects
             
             logger.info(f"Saved {len(corrections)} user corrections to {self.feedback_file}")
             return True
@@ -115,86 +120,19 @@ class UserFeedbackManager:
     
     def retrain_ml_model(self) -> Dict[str, Any]:
         """
-        Retrain the ML model with user corrections.
+        Placeholder for backwards compatibility.
+        
+        With the rule-based categorizer, retraining is not needed.
+        User corrections are automatically used on next categorization.
         
         Returns:
-            Training results dictionary
+            Dict indicating no retraining needed
         """
-        try:
-            from .parsers import Transaction
-            
-            # Load corrected data
-            with open(self.categorized_file, 'r') as f:
-                categorized_data = json.load(f)
-            
-            # Convert to Transaction objects
-            transactions = []
-            categories = []
-            
-            for item in categorized_data:
-                try:
-                    # Parse date
-                    date_str = item['date']
-                    if isinstance(date_str, str):
-                        if 'T' in date_str:
-                            date = datetime.fromisoformat(date_str)
-                        else:
-                            date = datetime.strptime(date_str, '%Y-%m-%d')
-                    else:
-                        date = date_str
-                    
-                    # Create Transaction object
-                    transaction = Transaction(
-                        date=date,
-                        description=item['description'],
-                        amount=item['amount'],
-                        balance=item.get('balance'),
-                        transaction_type=item.get('type', 'debit' if item['amount'] < 0 else 'credit'),
-                        payment_method=item.get('payment_method'),
-                        merchant=item['description'],
-                        location=None,
-                        raw_description=item['description']
-                    )
-                    
-                    transactions.append(transaction)
-                    
-                    # For hierarchical categorization, use combined category-subcategory label
-                    # This allows the ML model to learn the full hierarchical patterns
-                    category = item.get('category', 'other')
-                    subcategory = item.get('subcategory', 'unknown')
-                    
-                    # Create combined label for training: "category::subcategory"
-                    # This way the ML model can predict the full hierarchical classification
-                    combined_label = f"{category}::{subcategory}" if subcategory and subcategory != 'unknown' else category
-                    categories.append(combined_label)
-                    
-                except Exception as e:
-                    logger.warning(f"Skipping invalid transaction during retraining: {e}")
-            
-            # Retrain Pure ML model
-            pure_ml_categorizer = PureMLCategorizer()
-            
-            # Parse combined labels back to separate categories and subcategories
-            parsed_categories = []
-            parsed_subcategories = []
-            
-            for label in categories:
-                if '::' in label:
-                    category, subcategory = label.split('::', 1)
-                    parsed_categories.append(category)
-                    parsed_subcategories.append(subcategory)
-                else:
-                    parsed_categories.append(label)
-                    parsed_subcategories.append('unknown')
-            
-            training_results = pure_ml_categorizer.train_model(transactions, parsed_categories, parsed_subcategories)
-            
-            logger.info("Pure ML model retrained successfully with user corrections")
-            return training_results
-            
-        except Exception as e:
-            logger.error(f"Error retraining ML model: {e}")
-            return {'error': str(e)}
+        logger.info("Rule-based categorizer does not require retraining.")
+        return {
+            'status': 'not_needed',
+            'message': 'Rule-based categorizer uses corrections automatically'
+        }
     
     def _load_feedback(self) -> List[Dict[str, Any]]:
         """Load existing feedback data."""
@@ -203,7 +141,13 @@ class UserFeedbackManager:
                 with open(self.feedback_file, 'r') as f:
                     return json.load(f)
             except Exception as e:
-                logger.warning(f"Error loading feedback file: {e}")
+                # Backup the corrupt file to avoid repeated failures and data loss
+                try:
+                    backup_path = self.feedback_file + '.corrupt'
+                    os.replace(self.feedback_file, backup_path)
+                    logger.warning(f"Corrupt feedback file moved to {backup_path}: {e}")
+                except Exception:
+                    logger.warning(f"Error loading feedback file and failed to backup: {e}")
         return []
     
     def _is_similar_transaction(self, desc1: str, desc2: str) -> bool:
