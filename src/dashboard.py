@@ -961,6 +961,24 @@ class FinancialDashboard:
         if self.categorized_data:
             logger.info(f"Loaded {len(self.categorized_data)} transactions")
 
+    def reconciled_period(self, start, end):
+        """Report inputs for new pages; the legacy visualisations stay unchanged."""
+        from pathlib import Path
+        from .finance_reporting import reconcile_imported_period
+        from .financial_corrections import CorrectionStore
+
+        if self.currency_code != "GBP":
+            raise ValueError("Reconciled reporting currently supports GBP only")
+        settings_path = Path(config.get("data.categorized", "./data/categorized"))
+        corrections = CorrectionStore(settings_path / ".financial_corrections.json")
+        return reconcile_imported_period(
+            self.categorized_data,
+            start=start,
+            end=end,
+            coverage=self.statement_coverage,
+            overrides=corrections.read().corrections,
+        )
+
     def _get_account_filter_options(self):
         """Build account dropdown options from loaded transaction data."""
         options = [{'label': 'All Accounts', 'value': 'all'}]
