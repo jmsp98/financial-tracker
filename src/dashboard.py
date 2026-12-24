@@ -610,16 +610,16 @@ class FinancialDashboard:
         return subcat_key.replace('_', ' ').title() if subcat_key else 'General'
 
     def setup_layout(self):
-        """Setup the dashboard layout."""
-        self.app.layout = dbc.Container([
-            dbc.NavbarSimple(
-                brand="💰 Financial Tracker",
-                brand_href="#",
-                color="primary",
-                dark=True,
-                className="mb-4"
-            ),
-            
+        """Install the shell (header, nav, main, routing) around the legacy page."""
+        from .dashboard_ui.registry import build_registry
+        from .dashboard_ui.shell import install_shell
+
+        install_shell(self.app, build_registry(), self._legacy_layout())
+
+    def _legacy_layout(self):
+        """Layout for the legacy analytics page, mounted inside the shell at '/'."""
+        return dbc.Container([
+            html.H1("Dashboard", className="mb-3"),
             # Enhanced Balance Flow Summary cards
             dbc.Row([
                 dbc.Col([
