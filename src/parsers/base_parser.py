@@ -25,6 +25,8 @@ class Transaction:
     location: Optional[str]  # Transaction location if available
     raw_description: str  # Full original text for debugging
     reference: Optional[str] = None  # Lines 2+ from multi-line PDF transactions (location, card ref, etc.)
+    account: Optional[str] = None  # Human-readable account name (e.g. "HSBC Current", "American Express")
+    account_id: Optional[str] = None  # Opaque identifier for grouping (never expose raw account numbers)
 
 
 class BaseBankParser(ABC):

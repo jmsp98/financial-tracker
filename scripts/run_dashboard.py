@@ -20,7 +20,25 @@ def main():
         '--reprocess', action='store_true',
         help='Force re-extraction and categorization of all PDFs, ignoring cached data'
     )
+    parser.add_argument(
+        '--reset-overrides', action='store_true',
+        help='Delete user corrections and revert to rules-only categorization'
+    )
     args = parser.parse_args()
+    
+    # Handle --reset-overrides by deleting user_feedback.json and forcing reprocess
+    if args.reset_overrides:
+        import os
+        feedback_file = './data/categorized/user_feedback.json'
+        if os.path.exists(feedback_file):
+            try:
+                os.remove(feedback_file)
+                print(f"🗑️  Deleted user corrections: {feedback_file}")
+            except Exception as e:
+                print(f"⚠️  Could not delete {feedback_file}: {e}")
+        args.reprocess = True  # Force reprocessing after deleting overrides
+        print("🔄 Forcing reprocess to apply rules-only categorization...")
+    
     
     # Setup logging
     logging.basicConfig(

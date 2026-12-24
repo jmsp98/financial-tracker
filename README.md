@@ -5,7 +5,7 @@ A free, local financial tracker that processes HSBC bank statement PDFs and prov
 ## Features
 
 - **PDF Processing** -- Extracts transactions from HSBC statement PDFs using pdfplumber with penny-perfect balance validation
-- **ML Categorization** -- Pure ML-based transaction categorization (no API costs, runs offline)
+-- **Rule-based Categorization** -- Deterministic, fast rule-based categorization (no API costs, runs offline)
 - **Interactive Dashboard** -- Localhost web dashboard with Plotly charts, recurring payment detection, and vendor analysis
 - **Smart Caching** -- Processed data is cached so the dashboard starts in under a second on subsequent launches
 - **Privacy First** -- All data stays on your machine; nothing is sent to external services
@@ -39,11 +39,8 @@ You can also run pipeline stages separately:
 
 ```bash
 python scripts/process_statements.py data/raw data/processed     # Extract transactions from PDFs
-python scripts/categorize.py data/processed data/categorized      # ML categorization
+    python scripts/categorize.py data/processed data/categorized      # Rule-based categorization
 python scripts/analyze.py data/categorized                        # Generate analysis report
-python scripts/train_ml_model.py                                  # Retrain the ML model
-python scripts/create_training_data.py                            # Build training dataset
-python scripts/demo_pure_ml.py                                    # Demo the ML categorizer
 ```
 
 ## Project Structure

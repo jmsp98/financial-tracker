@@ -1,0 +1,16 @@
+salary:
+  - SALARY
+  - PAYROLL
+  - WAGES
+
+dividends:
+  - DIVIDEND
+  - DISTRIBUTION
+
+refunds:
+  - REFUND
+
+interest:
+  - INTEREST
+
+other_income: []

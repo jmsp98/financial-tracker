@@ -1,0 +1,18 @@
+paypal:
+  - PAYPAL
+  - PAYPAL PAYMENT
+
+bank_transfers:
+  - TRANSFER
+  - PAYMENT RECEIVED
+
+currency_card:
+  - MONZO
+  - REVOLUT
+  - WISE
+  - TRANSFERWISE
+  - STARLING
+  - KLARNA
+  - CLEARPAY
+
+friends_family: []

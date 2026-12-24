@@ -1,6 +1,7 @@
 """
-Pure ML Categorization script - Apply 100% ML-driven categorization to processed transactions.
-No rule-based fallbacks - uses advanced ML models for both categories and subcategories.
+Rule-based Categorization script - Apply deterministic rule-based categorization
+to processed transactions. This script mirrors the old ML categorization flow but
+uses the RuleCategorizer for deterministic, fast classification.
 """
 
 import os
@@ -13,7 +14,7 @@ from typing import List, Dict
 # Add src directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from src.pure_ml_categorizer import PureMLCategorizer
+from src.rule_categorizer import RuleCategorizer
 from src.parsers import Transaction
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,9 @@ def load_transactions_from_file(file_path: str) -> List[Transaction]:
                     payment_method=item.get('payment_method'),
                     merchant=item['description'],
                     location=None,
-                    raw_description=item['description']
+                    raw_description=item['description'],
+                    account=item.get('account'),
+                    account_id=item.get('account_id'),
                 )
                 transactions.append(transaction)
             except Exception as e:
@@ -82,13 +85,12 @@ def load_transactions_from_file(file_path: str) -> List[Transaction]:
 
 def main(input_dir: str, output_dir: str, use_ml: bool = True) -> bool:
     """
-    Main categorization function using Pure ML approach.
-    
+    Main categorization function using the RuleCategorizer.
+
     Args:
         input_dir: Directory containing processed transaction JSON files
         output_dir: Directory to save categorized transaction data
-        use_ml: Whether to use ML categorization (Pure ML only - no rule fallback)
-        
+
     Returns:
         True if successful, False otherwise
     """
@@ -115,17 +117,8 @@ def main(input_dir: str, output_dir: str, use_ml: bool = True) -> bool:
         else:
             logger.info(f"Found {len(json_files)} transaction files to categorize")
         
-        # Initialize pure ML categorizer
-        if not use_ml:
-            logger.warning("Pure ML categorizer requires ML to be enabled. Force-enabling ML mode.")
-            use_ml = True
-        
-        categorizer = PureMLCategorizer()
-        
-        # Check if model is trained
-        if not categorizer.is_trained:
-            logger.warning("Pure ML model is not trained. Categorization will return 'unknown' categories.")
-            logger.info("To train the model, use: python scripts/train_ml_model.py")
+        # Initialize rule-based categorizer
+        categorizer = RuleCategorizer()
         
         # Process each file
         all_categorized = []
@@ -143,11 +136,11 @@ def main(input_dir: str, output_dir: str, use_ml: bool = True) -> bool:
                 logger.warning(f"No valid transactions found in {json_file}")
                 continue
             
-            # Categorize transactions using pure ML
+            # Categorize transactions using rule-based categorizer
             categorized_transactions = categorizer.categorize_transactions(transactions)
             
-            # Count ML predictions vs unknown
-            ml_count = sum(1 for t in categorized_transactions if t.get('category') != 'unknown')
+            # Count rule-based predictions vs uncategorized/unknown
+            ml_count = sum(1 for t in categorized_transactions if t.get('category') not in ('unknown', 'uncategorized', ''))
             unknown = len(categorized_transactions) - ml_count
             ml_used_total += ml_count
             unknown_count += unknown
@@ -232,17 +225,15 @@ if __name__ == '__main__':
     # Command line interface
     if len(sys.argv) < 3:
         print("Usage: python categorize.py <input_dir> <output_dir>")
-        print("\nPure ML Categorization - No rule-based fallbacks")
-        print("Uses advanced machine learning models for 100% ML-driven categorization")
+        print("\nRule-based Categorization - deterministic, fast categorization using RuleCategorizer")
         print("\nExamples:")
         print("  python scripts/categorize.py data/processed_new data/categorized")
-        print("\nNote: Ensure ML model is trained using 'python scripts/train_ml_model.py'")
         sys.exit(1)
     
     input_dir = sys.argv[1]
     output_dir = sys.argv[2]
     
-    print("Using Pure ML categorization (100% ML-driven, no rule-based fallbacks)")
-    
-    success = main(input_dir, output_dir, use_ml=True)
+    print("Using RuleCategorizer for deterministic categorization")
+
+    success = main(input_dir, output_dir)
     sys.exit(0 if success else 1)

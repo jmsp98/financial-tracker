@@ -6,7 +6,6 @@ try:
     import dash
     from dash import dcc, html, Input, Output, callback, State, clientside_callback, ALL, MATCH
     import dash_bootstrap_components as dbc
-    import plotly.express as px
     import plotly.graph_objects as go
     HAS_DASH = True
 except ImportError:
@@ -22,6 +21,166 @@ from .analyzer import analyzer
 from .config import config
 
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Module-level function for parallel PDF processing
+# =============================================================================
+
+def _process_single_pdf(args: tuple) -> tuple:
+    """
+    Process a single PDF file and return transactions.
+    
+    This function is defined at module level to enable ProcessPoolExecutor
+    (which requires picklable functions).
+    
+    Args:
+        args: Tuple of (pdf_path, pdf_filename)
+        
+    Returns:
+        Tuple of (pdf_filename, transactions_list, error_message_or_none)
+    """
+    pdf_path, pdf_filename = args
+    
+    try:
+        # Import here to avoid circular imports and ensure clean process state
+        from .parsers.parser_factory import ParserFactory
+        
+        parser_factory = ParserFactory()
+        parser = parser_factory.create_parser(pdf_path=pdf_path)
+        
+        if parser is None:
+            return (pdf_filename, [], "no suitable parser found")
+        
+        if hasattr(parser, 'parse_transactions_from_pdf'):
+            transactions = parser.parse_transactions_from_pdf(pdf_path)
+        else:
+            # Fallback - need to extract text/tables
+            from .pdf_extractor import PDFExtractor
+            extractor = PDFExtractor()
+            text = extractor.extract_text(pdf_path)
+            tables = extractor.extract_tables(pdf_path)
+            transactions = parser.parse_transactions(text, tables)
+        
+        return (pdf_filename, transactions, None)
+        
+    except Exception as e:
+        return (pdf_filename, [], str(e))
+
+
+def _detect_inter_account_transfers(transactions: list, date_tolerance_days: int = 3) -> int:
+    """
+    Detect and mark inter-account transfers in categorized transactions.
+    
+    A transfer pair is two transactions across different accounts where:
+    - Dates are within `date_tolerance_days` of each other
+    - Amounts are opposite in sign and equal in absolute value
+    - At least one side has a transfer-like description (sort code, account number,
+      AMERICAN EXPRESS, PAYMENT RECEIVED, etc.)
+    
+    Matched transactions get:
+        category = 'transfers'
+        subcategory = 'inter_account'
+        transfer_pair_account = the other account's friendly name
+    
+    Returns the number of pairs detected.
+    """
+    from datetime import timedelta
+    
+    # Index transactions by account for efficient matching
+    by_account = {}
+    for i, t in enumerate(transactions):
+        acct = t.get('account')
+        if acct:
+            by_account.setdefault(acct, []).append((i, t))
+    
+    accounts = list(by_account.keys())
+    if len(accounts) < 2:
+        return 0
+    
+    # Track which indices have been matched (avoid double-matching)
+    matched = set()
+    pairs_found = 0
+    
+    for a_idx in range(len(accounts)):
+        for b_idx in range(a_idx + 1, len(accounts)):
+            acct_a = accounts[a_idx]
+            acct_b = accounts[b_idx]
+            
+            txns_a = by_account[acct_a]
+            txns_b = by_account[acct_b]
+            
+            for idx_a, ta in txns_a:
+                if idx_a in matched:
+                    continue
+                
+                amt_a = ta.get('amount', 0)
+                if amt_a == 0:
+                    continue
+                
+                date_a = ta.get('date')
+                if isinstance(date_a, str):
+                    from datetime import datetime as dt
+                    date_a = dt.fromisoformat(date_a.replace('Z', '+00:00'))
+                
+                for idx_b, tb in txns_b:
+                    if idx_b in matched:
+                        continue
+                    
+                    amt_b = tb.get('amount', 0)
+                    
+                    # Must be opposite sign and equal absolute value
+                    if abs(amt_a + amt_b) > 0.005:
+                        continue
+                    
+                    date_b = tb.get('date')
+                    if isinstance(date_b, str):
+                        from datetime import datetime as dt
+                        date_b = dt.fromisoformat(date_b.replace('Z', '+00:00'))
+                    
+                    # Check date proximity
+                    if abs((date_a - date_b).days) > date_tolerance_days:
+                        continue
+                    
+                    # Check for transfer-like description on at least one side
+                    desc_a = (ta.get('description') or '').upper()
+                    desc_b = (tb.get('description') or '').upper()
+                    pm_a = (ta.get('payment_method') or '').upper()
+                    pm_b = (tb.get('payment_method') or '').upper()
+                    
+                    transfer_hints = [
+                        'TFR', 'TRANSFER', 'AMERICAN EXPRESS', 'PAYMENT RECEIVED',
+                        '400109',  # HSBC sort code prefix in descriptions
+                    ]
+                    
+                    has_hint = (
+                        any(h in desc_a for h in transfer_hints) or
+                        any(h in desc_b for h in transfer_hints) or
+                        pm_a in ('TFR', 'FP') or
+                        pm_b in ('TFR', 'FP')
+                    )
+                    
+                    if not has_hint:
+                        continue
+                    
+                    # Match found — mark both transactions
+                    matched.add(idx_a)
+                    matched.add(idx_b)
+                    
+                    transactions[idx_a]['category'] = 'transfers'
+                    transactions[idx_a]['subcategory'] = 'inter_account'
+                    transactions[idx_a]['transfer_pair_account'] = acct_b
+                    transactions[idx_a]['categorization_method'] = 'transfer_detection'
+                    
+                    transactions[idx_b]['category'] = 'transfers'
+                    transactions[idx_b]['subcategory'] = 'inter_account'
+                    transactions[idx_b]['transfer_pair_account'] = acct_a
+                    transactions[idx_b]['categorization_method'] = 'transfer_detection'
+                    
+                    pairs_found += 1
+                    break  # Move to next txn in account A
+    
+    return pairs_found
 
 
 class FinancialDashboard:
@@ -108,8 +267,14 @@ class FinancialDashboard:
             processed_path = config.get('data.processed', './data/processed')
             categorized_path = config.get('data.categorized', './data/categorized')
             
-            # Check if there are PDF files in raw directory
-            pdf_files = [f for f in os.listdir(raw_path) if f.lower().endswith('.pdf')]
+            # Recursively discover PDF files in raw directory and subdirectories
+            pdf_files = []
+            for dirpath, _dirnames, filenames in os.walk(raw_path):
+                for fname in filenames:
+                    if fname.lower().endswith('.pdf'):
+                        # Store as relative path from raw_path (e.g. "HSBC Savings/2025-12-04_Statement.pdf")
+                        rel_path = os.path.relpath(os.path.join(dirpath, fname), raw_path)
+                        pdf_files.append(rel_path)
             
             if not pdf_files:
                 logger.info("No PDF bank statements found in data/raw/")
@@ -140,7 +305,7 @@ class FinancialDashboard:
                         
                         print(f"\n📄 Using cached data ({txn_count} transactions from {len(current_pdfs)} PDFs).")
                         print(f"   Use --reprocess to re-extract from PDFs.\n")
-                        return True
+                        return None
                     else:
                         print(f"\n📄 New PDF(s) detected: {', '.join(sorted(new_pdfs))}. Re-processing all statements...")
             else:
@@ -151,7 +316,7 @@ class FinancialDashboard:
             # Import processing modules
             from .pdf_extractor import PDFExtractor
             from .parsers.parser_factory import ParserFactory
-            from .pure_ml_categorizer import PureMLCategorizer
+            from .rule_categorizer import RuleCategorizer
             
             # Create directories
             os.makedirs(processed_path, exist_ok=True)
@@ -164,41 +329,68 @@ class FinancialDashboard:
             
             print(f"\n📄 Processing {len(pdf_files)} PDF statements...")
             
-            for pdf_file in sorted(pdf_files):
-                pdf_path = os.path.join(raw_path, pdf_file)
-                
+            # Prepare arguments for processing
+            pdf_args = [
+                (os.path.join(raw_path, pdf_file), pdf_file)
+                for pdf_file in sorted(pdf_files)
+            ]
+            
+            # Try parallel processing first, fall back to sequential if it fails
+            use_parallel = True
+            
+            if use_parallel and len(pdf_files) > 1:
                 try:
-                    # Get appropriate parser first
-                    extractor = PDFExtractor()
-                    text = extractor.extract_text(pdf_path)
-                    parser = parser_factory.create_parser(text)
+                    from concurrent.futures import ProcessPoolExecutor, as_completed
                     
-                    if parser:
-                        # Check if parser has direct PDF parsing method
-                        if hasattr(parser, 'parse_transactions_from_pdf'):
-                            transactions = parser.parse_transactions_from_pdf(pdf_path)
-                        else:
-                            tables = extractor.extract_tables(pdf_path)
-                            transactions = parser.parse_transactions(text, tables)
+                    max_workers = min(4, len(pdf_files))
+                    
+                    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                        future_to_pdf = {
+                            executor.submit(_process_single_pdf, args): args[1]
+                            for args in pdf_args
+                        }
                         
-                        if len(transactions) == 0:
-                            print(f"  ⚠️  {pdf_file}: 0 transactions (parser: {type(parser).__name__}) - SKIPPED")
-                            failed_pdfs.append(pdf_file)
-                        else:
-                            print(f"  ✅  {pdf_file}: {len(transactions)} transactions")
-                            all_transactions.extend(transactions)
-                        
-                        logger.info(f"Extracted {len(transactions)} transactions from {pdf_file}")
-                    else:
-                        print(f"  ❌  {pdf_file}: no suitable parser found")
-                        failed_pdfs.append(pdf_file)
-                        logger.warning(f"No suitable parser found for {pdf_file}")
-                        
+                        for future in as_completed(future_to_pdf):
+                            pdf_filename = future_to_pdf[future]
+                            try:
+                                filename, transactions, error = future.result()
+                                
+                                if error:
+                                    print(f"  ❌  {filename}: {error}")
+                                    failed_pdfs.append(filename)
+                                elif len(transactions) == 0:
+                                    print(f"  ⚠️  {filename}: 0 transactions - SKIPPED")
+                                    failed_pdfs.append(filename)
+                                else:
+                                    print(f"  ✅  {filename}: {len(transactions)} transactions")
+                                    all_transactions.extend(transactions)
+                                    
+                            except Exception as e:
+                                print(f"  ❌  {pdf_filename}: error - {e}")
+                                failed_pdfs.append(pdf_filename)
+                                logger.error(f"Error processing {pdf_filename}: {e}")
+                                
                 except Exception as e:
-                    print(f"  ❌  {pdf_file}: error - {e}")
-                    failed_pdfs.append(pdf_file)
-                    logger.error(f"Error processing {pdf_file}: {e}")
-                    continue
+                    logger.warning(f"Parallel processing failed ({e}), falling back to sequential")
+                    use_parallel = False
+                    all_transactions = []
+                    failed_pdfs = []
+            
+            # Sequential fallback
+            if not use_parallel or len(pdf_files) == 1:
+                for args in pdf_args:
+                    pdf_path, pdf_filename = args
+                    filename, transactions, error = _process_single_pdf(args)
+                    
+                    if error:
+                        print(f"  ❌  {filename}: {error}")
+                        failed_pdfs.append(filename)
+                    elif len(transactions) == 0:
+                        print(f"  ⚠️  {filename}: 0 transactions - SKIPPED")
+                        failed_pdfs.append(filename)
+                    else:
+                        print(f"  ✅  {filename}: {len(transactions)} transactions")
+                        all_transactions.extend(transactions)
             
             # Summary
             success_count = len(pdf_files) - len(failed_pdfs)
@@ -208,7 +400,7 @@ class FinancialDashboard:
             
             if not all_transactions:
                 logger.warning("No transactions extracted from PDF files")
-                return False
+                return None
             
             # Step 2: Save processed transactions
             processed_data = []
@@ -221,7 +413,9 @@ class FinancialDashboard:
                     'transaction_type': txn.transaction_type,
                     'payment_method': txn.payment_method,
                     'raw_description': txn.raw_description,
-                    'reference': txn.reference
+                    'reference': txn.reference,
+                    'account': txn.account,
+                    'account_id': txn.account_id,
                 })
             
             processed_file = os.path.join(processed_path, 'all_transactions.json')
@@ -230,100 +424,191 @@ class FinancialDashboard:
             
             logger.info(f"Saved {len(processed_data)} processed transactions")
             
-            # Step 3: Categorize transactions using Pure ML
-            categorizer = PureMLCategorizer()
+            # Step 3: Categorize transactions using RuleCategorizer
+            categorizer = RuleCategorizer()
             categorized_transactions = categorizer.categorize_transactions(all_transactions)
-            
-            # Step 4: Save categorized transactions
+
+            # Step 3b: Detect inter-account transfers
+            transfer_pairs = _detect_inter_account_transfers(categorized_transactions)
+            if transfer_pairs:
+                print(f"🔄 Detected {transfer_pairs} inter-account transfer pairs")
+
+            # Step 4: Save categorized transactions (cache)
             categorized_file = os.path.join(categorized_path, 'all_categorized_transactions.json')
             with open(categorized_file, 'w') as f:
                 json.dump(categorized_transactions, f, indent=2, default=str)
-            
+
             logger.info(f"Auto-processing complete! Categorized {len(categorized_transactions)} transactions")
-            
+
             # Step 5: Write cache metadata so next startup can skip re-processing
             self._write_cache_meta(pdf_files)
-            
+
             # Count ML vs unknown predictions
             ml_predictions = sum(1 for t in categorized_transactions if t.get('category') != 'unknown')
             unknown_predictions = len(categorized_transactions) - ml_predictions
             logger.info(f"ML categorized: {ml_predictions}, Unknown: {unknown_predictions}")
-            
-            if not categorizer.is_trained:
-                logger.info("💡 Train the ML model for better categorization: python scripts/train_ml_model.py")
-            
-            return True
+
+            if hasattr(categorizer, 'is_trained') and not getattr(categorizer, 'is_trained'):
+                logger.info("💡 ML model not trained (rule-based categorizer in use)")
+
+            # Return categorized transactions directly to avoid JSON round-trip
+            return categorized_transactions
             
         except Exception as e:
             logger.error(f"Auto-processing failed: {e}")
-            return False
+            return None
 
     def load_data(self):
         """Load categorized transaction data and detect currency. Auto-process if needed."""
         categorized_path = config.get('data.categorized', './data/categorized')
-        
         # First, try auto-processing any new bank statements
-        processing_success = self.auto_process_bank_statements()
-        
-        if not processing_success:
-            print("⚠️  Auto-processing extracted 0 transactions from raw PDFs")
-            # Check if stale cached data exists
-            target_file = os.path.join(categorized_path, 'all_categorized_transactions.json')
-            if os.path.exists(target_file):
-                mod_time = datetime.fromtimestamp(os.path.getmtime(target_file))
-                print(f"   Loading previously cached data from {mod_time.strftime('%Y-%m-%d %H:%M')} (may be outdated)")
-            else:
-                print("   No cached data available either. Dashboard will be empty.")
-        
-        # Look for the most recent categorized data file
-        try:
-            files = [f for f in os.listdir(categorized_path) if f.endswith('.json')]
-            if files:
-                # Try to find the combined file first
-                if 'all_categorized_transactions.json' in files:
-                    file_path = os.path.join(categorized_path, 'all_categorized_transactions.json')
+        processing_result = self.auto_process_bank_statements()
+
+        # If we got data directly from processing, use it (skip JSON read)
+        if processing_result is not None and isinstance(processing_result, list) and len(processing_result) > 0:
+            logger.info(f"Using {len(processing_result)} transactions from processing (no JSON re-read)")
+            data = processing_result
+        else:
+            if processing_result is None:
+                # Check if stale cached data exists
+                target_file = os.path.join(categorized_path, 'all_categorized_transactions.json')
+                if not os.path.exists(target_file):
+                    print("⚠️  No cached data available. Dashboard will be empty.")
+                    self.categorized_data = []
+                    self.currency_symbol = '£'
+                    self.currency_code = 'GBP'
+                    return
+
+            # Look for the most recent categorized data file
+            try:
+                files = [f for f in os.listdir(categorized_path) if f.endswith('.json')]
+                if files:
+                    # Try to find the combined file first
+                    if 'all_categorized_transactions.json' in files:
+                        file_path = os.path.join(categorized_path, 'all_categorized_transactions.json')
+                    else:
+                        latest_file = max(files, key=lambda f: os.path.getctime(os.path.join(categorized_path, f)))
+                        file_path = os.path.join(categorized_path, latest_file)
+                    
+                    with open(file_path, 'r') as f:
+                        data = json.load(f)
                 else:
-                    latest_file = max(files, key=lambda f: os.path.getctime(os.path.join(categorized_path, f)))
-                    file_path = os.path.join(categorized_path, latest_file)
-                
-                with open(file_path, 'r') as f:
-                    data = json.load(f)
-                
-                # Handle both old format (list of transactions) and new format (dict with metadata)
-                if isinstance(data, dict) and 'transactions' in data:
-                    # New format with currency information
-                    transactions = data['transactions']
-                    if 'currency' in data:
-                        currency_info = data['currency']
-                        self.currency_symbol = currency_info.get('symbol', '£')
-                        self.currency_code = currency_info.get('iso_code', 'GBP')
-                        logger.info(f"Loaded currency: {self.currency_symbol} ({self.currency_code})")
-                else:
-                    # Old format - just list of transactions
-                    transactions = data
-                    # Check if transactions have currency fields
-                    if transactions and isinstance(transactions[0], dict):
-                        if 'currency_symbol' in transactions[0]:
-                            self.currency_symbol = transactions[0]['currency_symbol']
-                        if 'currency_code' in transactions[0]:
-                            self.currency_code = transactions[0]['currency_code']
-                
-                # Convert date strings back to datetime objects
-                for transaction in transactions:
-                    if isinstance(transaction, dict) and 'date' in transaction:
-                        transaction['date'] = datetime.fromisoformat(transaction['date'])
-                
-                self.categorized_data = transactions
-                logger.info(f"Loaded {len(self.categorized_data)} transactions from {os.path.basename(file_path)}")
-                logger.info(f"Using currency: {self.currency_symbol} ({self.currency_code})")
-            else:
-                logger.warning("No categorized data files found. Run processing and categorization first.")
-                
-        except Exception as e:
-            logger.error(f"Error loading data: {e}")
-            import traceback
-            traceback.print_exc()
+                    logger.warning("No categorized data files found. Run processing and categorization first.")
+                    self.categorized_data = []
+                    self.currency_symbol = '£'
+                    self.currency_code = 'GBP'
+                    return
+            except Exception as e:
+                logger.error(f"Error loading data: {e}")
+                import traceback
+                traceback.print_exc()
+
+        # Handle both old format (list of transactions) and new format (dict with metadata)
+        if isinstance(data, dict) and 'transactions' in data:
+            transactions = data['transactions']
+            if 'currency' in data:
+                currency_info = data['currency']
+                self.currency_symbol = currency_info.get('symbol', '£')
+                self.currency_code = currency_info.get('iso_code', 'GBP')
+                logger.info(f"Loaded currency: {self.currency_symbol} ({self.currency_code})")
+        else:
+            transactions = data
+            self.currency_symbol = '£'
+            self.currency_code = 'GBP'
+
+        # Parse date strings to datetime objects if needed
+        for txn in transactions:
+            if isinstance(txn['date'], str):
+                try:
+                    txn['date'] = datetime.fromisoformat(txn['date'].replace('Z', '+00:00'))
+                except ValueError:
+                    try:
+                        txn['date'] = datetime.strptime(txn['date'], '%Y-%m-%d')
+                    except ValueError:
+                        logger.warning(f"Could not parse date: {txn['date']}")
+
+        self.categorized_data = transactions
+
+        # Ensure every transaction has a txn_id (may be absent in older caches)
+        from .rule_categorizer import assign_txn_ids, TransactionOverrideStore
+        assign_txn_ids(self.categorized_data)
+
+        # Apply any per-transaction overrides saved by the user
+        self._override_store = TransactionOverrideStore()
+        applied = self._override_store.apply(self.categorized_data)
+        if applied:
+            logger.info(f"Applied {applied} per-transaction overrides from store")
+
+        if self.categorized_data:
+            logger.info(f"Loaded {len(self.categorized_data)} transactions")
     
+    def _get_account_filter_options(self):
+        """Build account dropdown options from loaded transaction data."""
+        options = [{'label': 'All Accounts', 'value': 'all'}]
+        if self.categorized_data:
+            accounts = sorted(set(
+                t.get('account') for t in self.categorized_data
+                if t.get('account')
+            ))
+            for account in accounts:
+                count = sum(1 for t in self.categorized_data if t.get('account') == account)
+                options.append({'label': f'{account} ({count})', 'value': account})
+        return options
+    
+    def _filter_by_account(self, data, account_value):
+        """Filter transaction list by account dropdown value."""
+        if not account_value or account_value == 'all':
+            return data
+        return [t for t in data if t.get('account') == account_value]
+
+    def _apply_filters(self, account_value, start_date, end_date):
+        """Apply the full filter pipeline in the correct order.
+
+        Pipeline:
+        1. If "All Accounts" → strip inter-account transfers (category='transfers')
+           Else → filter to the selected account (transfers remain visible)
+        2. Apply date range filter
+
+        This ensures transfers are removed *before* date windowing so that
+        cross-date-boundary pairs are never partially visible.
+        """
+        data = self.categorized_data
+
+        if not account_value or account_value == 'all':
+            # Strip inter-account transfers in aggregate view
+            data = [t for t in data if t.get('category') != 'transfers']
+        else:
+            # Single-account view: keep transfers so user sees money moving
+            data = [t for t in data if t.get('account') == account_value]
+
+        # Date filter is always last
+        data = analyzer.filter_transactions_by_date_range(data, start_date, end_date)
+        return data
+
+    def _cat_name(self, key):
+        """Look up the display name for a category key.
+
+        Falls back to the key with underscores replaced by spaces and
+        title-cased if the key is not in the taxonomy (e.g. user-created).
+        """
+        from .rule_categorizer import CATEGORIES
+        entry = CATEGORIES.get(key)
+        if entry:
+            return entry['name']
+        return key.replace('_', ' ').title() if key else 'Unknown'
+
+    def _subcat_name(self, cat_key, subcat_key):
+        """Look up the display name for a subcategory key.
+
+        Falls back to the key with underscores replaced by spaces and
+        title-cased if not found.
+        """
+        from .rule_categorizer import CATEGORIES
+        cat = CATEGORIES.get(cat_key)
+        if cat and subcat_key in cat.get('subcategories', {}):
+            return cat['subcategories'][subcat_key]
+        return subcat_key.replace('_', ' ').title() if subcat_key else 'General'
+
     def setup_layout(self):
         """Setup the dashboard layout."""
         self.app.layout = dbc.Container([
@@ -387,7 +672,7 @@ class FinancialDashboard:
                 ], width=2),
             ], className="mb-4"),
             
-            # Date range selector
+            # Date range selector and account filter
             dbc.Row([
                 dbc.Col([
                     dbc.Card([
@@ -401,7 +686,21 @@ class FinancialDashboard:
                             )
                         ])
                     ])
-                ], width=12)
+                ], width=8),
+                dbc.Col([
+                    dbc.Card([
+                        dbc.CardBody([
+                            html.H5("Account"),
+                            dcc.Dropdown(
+                                id='account-filter',
+                                options=self._get_account_filter_options(),
+                                value='all',
+                                clearable=False,
+                                style={'fontSize': '0.9em'}
+                            )
+                        ])
+                    ])
+                ], width=4),
             ], className="mb-4"),
             
             # Tabs for different views
@@ -409,16 +708,181 @@ class FinancialDashboard:
                 dbc.Tab(label="📊 Analytics", tab_id="analytics"),
                 dbc.Tab(label="📂 Categories", tab_id="categories"),
                 dbc.Tab(label="🔄 Recurring & Vendors", tab_id="recurring-vendors"),
-                dbc.Tab(label="🔍 Review 'Other'", tab_id="review-other"),
-                dbc.Tab(label="📋 All Transactions", tab_id="all-transactions"),
+                dbc.Tab(label="🔍 Review Uncategorized", tab_id="review-other"),
             ], id="main-tabs", active_tab="analytics"),
             
-            html.Div(id="tab-content", className="mt-4")
+            html.Div(id="tab-content", className="mt-4"),
+            
+            # Global modal for creating new subcategory
+            dbc.Modal([
+                dbc.ModalHeader(dbc.ModalTitle("Create New Subcategory")),
+                dbc.ModalBody([
+                    html.Div([
+                        html.Label("Category:"),
+                        html.Div(id="new-subcat-category-name", style={'fontWeight': 'bold'})
+                    ], className="mb-3"),
+                    html.Div([
+                        html.Label("Subcategory Name:"),
+                        dbc.Input(
+                            id="new-subcat-name-input",
+                            placeholder="Enter subcategory name (e.g., Tackle & Equipment)",
+                            type="text"
+                        )
+                    ], className="mb-3"),
+                    html.Div(id="new-subcat-error-msg", style={'color': 'red'})
+                ]),
+                dbc.ModalFooter([
+                    dbc.Button("Cancel", id="new-subcat-cancel-btn", color="secondary"),
+                    dbc.Button("Create", id="new-subcat-create-btn", color="primary")
+                ])
+            ], id="new-subcat-modal", is_open=False),
+            
+            # Global modal for creating new category
+            dbc.Modal([
+                dbc.ModalHeader(dbc.ModalTitle("Create New Category")),
+                dbc.ModalBody([
+                    html.Div([
+                        html.Label("Category Name:"),
+                        dbc.Input(
+                            id="new-cat-name-input",
+                            placeholder="Enter category name (e.g., Fishing)",
+                            type="text"
+                        )
+                    ], className="mb-3"),
+                    html.Div([
+                        html.Label("First Subcategory (optional):"),
+                        dbc.Input(
+                            id="new-cat-subcat-input",
+                            placeholder="Enter first subcategory name (optional)",
+                            type="text"
+                        )
+                    ], className="mb-3"),
+                    html.Div(id="new-cat-error-msg", style={'color': 'red'})
+                ]),
+                dbc.ModalFooter([
+                    dbc.Button("Cancel", id="new-cat-cancel-btn", color="secondary"),
+                    dbc.Button("Create", id="new-cat-create-btn", color="primary")
+                ])
+            ], id="new-cat-modal", is_open=False),
+
+            # Global modal for re-categorizing any transaction
+            dbc.Modal([
+                dbc.ModalHeader(dbc.ModalTitle("Re-categorize Transaction")),
+                dbc.ModalBody([
+                    html.Div(id="recat-txn-info", className="mb-3"),
+                    html.Div([
+                        html.Label("Category:", className="fw-bold"),
+                        dcc.Dropdown(id="recat-category-dropdown", placeholder="Select category..."),
+                    ], className="mb-3"),
+                    html.Div([
+                        html.Label("Subcategory:", className="fw-bold"),
+                        dcc.Dropdown(id="recat-subcategory-dropdown", placeholder="Select subcategory...", disabled=True),
+                    ], className="mb-3"),
+                ]),
+                dbc.ModalFooter([
+                    dbc.Button("Cancel", id="recat-cancel-btn", color="secondary"),
+                    dbc.Button("Apply", id="recat-apply-btn", color="primary"),
+                ]),
+            ], id="recat-modal", is_open=False),
+            dcc.Store(id="recat-txn-id-store", data=None),
+
+            # Global feedback area for re-categorization
+            html.Div(id="global-recat-feedback", style={'position': 'fixed', 'top': '10px', 'right': '10px', 'zIndex': 9999, 'width': '400px'}),
+            
+            # Store for tracking which category triggered CREATE_NEW_SUBCATEGORY
+            dcc.Store(id="pending-subcategory-context", data={}),
+            
+            # Store for user categories (triggers refresh in dropdowns)
+            dcc.Store(id="user-categories-store", data={})
             
         ], fluid=True)
     
     def setup_callbacks(self):
         """Setup dashboard callbacks."""
+        import dash
+        from dash import Input, Output, State, MATCH, ALL, callback
+        from .rule_categorizer import RuleCategorizer
+        
+        # Helper function for calculating preset date ranges
+        def _calculate_preset_date_range(latest_txn_date, preset_name, aggregation):
+            """
+            Calculate date range for a given preset and aggregation level.
+            
+            Args:
+                latest_txn_date: Latest transaction date in filtered data (datetime)
+                preset_name: '1w', '1m', '3m', '6m', '1y', '2y', 'all'
+                aggregation: 'daily', 'weekly', or 'monthly'
+            
+            Returns:
+                (start_date, end_date) tuple as datetime objects
+                or (None, None) for 'all' to indicate full range
+            """
+            if preset_name == 'all':
+                return (None, None)
+            
+            # Days mapping for each preset
+            mapping = {
+                'daily': {
+                    '1w': 7,
+                    '1m': 30,
+                    '3m': 90,
+                },
+                'weekly': {
+                    '3m': 90,
+                    '6m': 180,
+                    '1y': 365,
+                },
+                'monthly': {
+                    '6m': 180,
+                    '1y': 365,
+                    '2y': 730,
+                    'all': None,
+                }
+            }
+            
+            days = mapping.get(aggregation, {}).get(preset_name)
+            if days:
+                start = latest_txn_date - timedelta(days=days)
+                return (start, latest_txn_date)
+            return (None, None)
+        
+        # Store reference to helper for use in callbacks
+        self._calculate_preset_date_range = _calculate_preset_date_range
+        
+        # Callback for rendering dynamic preset buttons based on aggregation
+        @self.app.callback(
+            Output('waterfall-preset-buttons', 'children'),
+            [Input('waterfall-agg-store', 'data')],
+            prevent_initial_call=False
+        )
+        def render_waterfall_preset_buttons(aggregation):
+            """Render appropriate preset buttons based on current aggregation."""
+            aggregation = aggregation or 'daily'
+            
+            if aggregation == 'daily':
+                # Daily: 1W, 1M, 3M (no All)
+                buttons = dbc.ButtonGroup([
+                    dbc.Button("1W", id={'type': 'waterfall-preset-btn', 'index': '1w'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("1M", id={'type': 'waterfall-preset-btn', 'index': '1m'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("3M", id={'type': 'waterfall-preset-btn', 'index': '3m'}, color="outline-secondary", size="sm", n_clicks=0),
+                ], size="sm")
+            elif aggregation == 'weekly':
+                # Weekly: 3M, 6M, 1Y (no All)
+                buttons = dbc.ButtonGroup([
+                    dbc.Button("3M", id={'type': 'waterfall-preset-btn', 'index': '3m'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("6M", id={'type': 'waterfall-preset-btn', 'index': '6m'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("1Y", id={'type': 'waterfall-preset-btn', 'index': '1y'}, color="outline-secondary", size="sm", n_clicks=0),
+                ], size="sm")
+            else:  # monthly
+                # Monthly: 6M, 1Y, 2Y, All
+                buttons = dbc.ButtonGroup([
+                    dbc.Button("6M", id={'type': 'waterfall-preset-btn', 'index': '6m'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("1Y", id={'type': 'waterfall-preset-btn', 'index': '1y'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("2Y", id={'type': 'waterfall-preset-btn', 'index': '2y'}, color="outline-secondary", size="sm", n_clicks=0),
+                    dbc.Button("All", id={'type': 'waterfall-preset-btn', 'index': 'all'}, color="outline-secondary", size="sm", n_clicks=0),
+                ], size="sm")
+            
+            return buttons
         
         # Callback for updating enhanced balance flow summary cards
         @self.app.callback(
@@ -429,18 +893,16 @@ class FinancialDashboard:
              Output('ending-balance', 'children'),
              Output('total-transactions', 'children')],
             [Input('date-range-picker', 'start_date'),
-             Input('date-range-picker', 'end_date')]
+             Input('date-range-picker', 'end_date'),
+             Input('account-filter', 'value')]
         )
-        def update_summary_cards(start_date, end_date):
-            # Filter data by date range
+        def update_summary_cards(start_date, end_date, account_value):
             if start_date:
                 start_date = datetime.fromisoformat(start_date)
             if end_date:
                 end_date = datetime.fromisoformat(end_date)
             
-            filtered_data = analyzer.filter_transactions_by_date_range(
-                self.categorized_data, start_date, end_date
-            )
+            filtered_data = self._apply_filters(account_value, start_date, end_date)
             
             if not filtered_data:
                 return (
@@ -450,7 +912,6 @@ class FinancialDashboard:
                     f"{self.currency_symbol}0.00",
                     f"{self.currency_symbol}0.00",
                     "0",
-                    "No transactions in selected date range"
                 )
             
             # Sort transactions by date to get chronological order
@@ -474,7 +935,6 @@ class FinancialDashboard:
                              className="text-success" if net_flow >= 0 else "text-danger"),
                     "N/A",
                     f"{len(filtered_data):,}",
-                    dbc.Alert("⚠️ No balance information available in transactions", color="warning", className="mb-0")
                 )
             
             # Get starting and ending balances from available balance data
@@ -518,18 +978,17 @@ class FinancialDashboard:
             Output('tab-content', 'children'),
             [Input('main-tabs', 'active_tab'),
              Input('date-range-picker', 'start_date'),
-             Input('date-range-picker', 'end_date')]
+             Input('date-range-picker', 'end_date'),
+             Input('user-categories-store', 'data'),
+             Input('account-filter', 'value')]
         )
-        def update_tab_content(active_tab, start_date, end_date):
-            # Filter data by date range
+        def update_tab_content(active_tab, start_date, end_date, user_categories_update, account_value):
             if start_date:
                 start_date = datetime.fromisoformat(start_date)
             if end_date:
                 end_date = datetime.fromisoformat(end_date)
             
-            filtered_data = analyzer.filter_transactions_by_date_range(
-                self.categorized_data, start_date, end_date
-            )
+            filtered_data = self._apply_filters(account_value, start_date, end_date)
             
             if active_tab == "analytics":
                 return self.create_analytics_tab(filtered_data)
@@ -538,62 +997,195 @@ class FinancialDashboard:
             elif active_tab == "recurring-vendors":
                 return self.create_recurring_vendors_tab(filtered_data)
             elif active_tab == "review-other":
-                return self.create_review_other_tab(filtered_data)
-            elif active_tab == "all-transactions":
-                return self.create_all_transactions_tab(filtered_data)
+                return self.create_review_uncategorized_tab(filtered_data)
             
             return html.Div("Select a tab")
         
-        # Waterfall aggregation callback
+        # Waterfall aggregation button callback - handles aggregation level changes
         @self.app.callback(
             [Output('daily-waterfall-chart', 'figure'),
              Output('waterfall-daily-btn', 'color'),
              Output('waterfall-weekly-btn', 'color'),
-             Output('waterfall-monthly-btn', 'color')],
+             Output('waterfall-monthly-btn', 'color'),
+             Output('waterfall-agg-store', 'data'),
+             Output('waterfall-date-range-store', 'data'),
+             Output('waterfall-date-range', 'start_date'),
+             Output('waterfall-date-range', 'end_date')],
             [Input('waterfall-daily-btn', 'n_clicks'),
              Input('waterfall-weekly-btn', 'n_clicks'),
              Input('waterfall-monthly-btn', 'n_clicks'),
              Input('date-range-picker', 'start_date'),
-             Input('date-range-picker', 'end_date')],
-            [State('daily-waterfall-chart', 'figure')],
+             Input('date-range-picker', 'end_date'),
+             Input('waterfall-date-range', 'start_date'),
+             Input('waterfall-date-range', 'end_date'),
+             Input('waterfall-date-range-store', 'data'),
+             Input('account-filter', 'value')],
+            [State('waterfall-agg-store', 'data')],
             prevent_initial_call=False
         )
-        def update_waterfall_aggregation(daily_clicks, weekly_clicks, monthly_clicks, start_date, end_date, current_fig):
-            """Handle waterfall aggregation button clicks and date range changes."""
+        def update_waterfall_aggregation(daily_clicks, weekly_clicks, monthly_clicks,
+                                        main_start_date, main_end_date,
+                                        custom_start, custom_end,
+                                        stored_range, account_value, stored_agg):
+            """Consolidated callback handling aggregation buttons, main date range, and custom date picker.
+            
+            This single callback eliminates race conditions by:
+            1. Consolidating all chart updates in one place
+            2. Ensuring aggregation state is always consistent
+            3. Preventing partial renders from incomplete date selections
+            """
             ctx = dash.callback_context
             
-            # Filter data by date range
-            if start_date:
-                start_date = datetime.fromisoformat(start_date)
-            if end_date:
-                end_date = datetime.fromisoformat(end_date)
+            # Filter data by main date range
+            if main_start_date:
+                main_start_date = datetime.fromisoformat(main_start_date)
+            if main_end_date:
+                main_end_date = datetime.fromisoformat(main_end_date)
             
-            filtered_data = analyzer.filter_transactions_by_date_range(
-                self.categorized_data, start_date, end_date
-            )
+            filtered_data = self._apply_filters(account_value, main_start_date, main_end_date)
             
-            # Determine which aggregation to use
-            aggregation = 'daily'  # default
+            if not filtered_data:
+                # Return defaults with empty figure
+                return (self._create_empty_chart("No data available"), 
+                       "primary", "outline-primary", "outline-primary",
+                       stored_agg or 'daily', {}, None, None)
+            
+            # Determine what triggered this callback
+            aggregation = stored_agg or 'daily'
+            aggregation_changed = False
+            custom_dates_changed = False
+            
             if ctx.triggered:
-                button_id = ctx.triggered[0]['prop_id'].split('.')[0]
-                if button_id == 'waterfall-weekly-btn':
-                    aggregation = 'weekly'
-                elif button_id == 'waterfall-monthly-btn':
-                    aggregation = 'monthly'
-                elif button_id == 'waterfall-daily-btn':
+                triggered_id = ctx.triggered[0]['prop_id'].split('.')[0]
+                
+                # Check if aggregation button was clicked
+                if triggered_id == 'waterfall-daily-btn':
                     aggregation = 'daily'
+                    aggregation_changed = True
+                elif triggered_id == 'waterfall-weekly-btn':
+                    aggregation = 'weekly'
+                    aggregation_changed = True
+                elif triggered_id == 'waterfall-monthly-btn':
+                    aggregation = 'monthly'
+                    aggregation_changed = True
+                # Check if custom date picker was changed
+                elif triggered_id in ['waterfall-date-range', 'waterfall-date-range-store']:
+                    custom_dates_changed = True
+                # Otherwise it's main date range or initial load
             
-            # Create the waterfall chart with the selected aggregation
-            waterfall_fig = self.create_waterfall_chart_with_aggregation(filtered_data, aggregation)
+            # Determine which dates to use for the chart
+            actual_custom_start = None
+            actual_custom_end = None
+            date_range_to_store = {}
+            date_picker_start = None
+            date_picker_end = None
             
-            # Update button colors for active state
+            if aggregation_changed:
+                # When aggregation changes, calculate and set default date range for that aggregation
+                latest_txn_date = max([t['date'] for t in filtered_data], default=None)
+                if latest_txn_date:
+                    # Map aggregation to default preset
+                    preset_map = {
+                        'daily': '1m',      # 1 month for daily
+                        'weekly': '6m',     # 6 months for weekly
+                        'monthly': '2y'     # 2 years for monthly
+                    }
+                    default_preset = preset_map.get(aggregation, '1m')
+                    calc_start, calc_end = self._calculate_preset_date_range(latest_txn_date, default_preset, aggregation)
+                    
+                    if calc_start and calc_end:
+                        actual_custom_start = calc_start
+                        actual_custom_end = calc_end
+                        date_range_to_store = {
+                            'start': calc_start.isoformat(),
+                            'end': calc_end.isoformat()
+                        }
+                        date_picker_start = calc_start.strftime('%Y-%m-%d')
+                        date_picker_end = calc_end.strftime('%Y-%m-%d')
+            elif custom_dates_changed:
+                # Only render if both start and end dates are set (complete selection)
+                if custom_start and custom_end:
+                    actual_custom_start = datetime.fromisoformat(custom_start) if isinstance(custom_start, str) else custom_start
+                    actual_custom_end = datetime.fromisoformat(custom_end) if isinstance(custom_end, str) else custom_end
+                    date_range_to_store = {
+                        'start': actual_custom_start.isoformat(),
+                        'end': actual_custom_end.isoformat()
+                    }
+                    date_picker_start = custom_start.split('T')[0] if isinstance(custom_start, str) else custom_start
+                    date_picker_end = custom_end.split('T')[0] if isinstance(custom_end, str) else custom_end
+                else:
+                    # Incomplete selection — don't render, just prevent update
+                    raise dash.exceptions.PreventUpdate
+            elif stored_range and 'start' in stored_range:
+                # Use stored custom date range if available (from preset buttons or previous selection)
+                actual_custom_start = datetime.fromisoformat(stored_range['start'])
+                actual_custom_end = datetime.fromisoformat(stored_range['end'])
+                date_range_to_store = stored_range
+                date_picker_start = stored_range['start'].split('T')[0]
+                date_picker_end = stored_range['end'].split('T')[0]
+            
+            # Create the waterfall chart
+            try:
+                waterfall_fig = self.create_waterfall_chart_with_aggregation(
+                    filtered_data, aggregation, actual_custom_start, actual_custom_end
+                )
+            except Exception as e:
+                waterfall_fig = self._create_empty_chart(f"Error: {str(e)}")
+            
+            # Update button colors for active aggregation
             daily_color = "primary" if aggregation == 'daily' else "outline-primary"
             weekly_color = "primary" if aggregation == 'weekly' else "outline-primary"
             monthly_color = "primary" if aggregation == 'monthly' else "outline-primary"
             
-            return waterfall_fig, daily_color, weekly_color, monthly_color
+            return (waterfall_fig, daily_color, weekly_color, monthly_color, aggregation,
+                   date_range_to_store, date_picker_start, date_picker_end)
         
-        # Income & Expenses aggregation callback
+        # Pattern-matching callback for preset button clicks
+        @self.app.callback(
+            [Output('waterfall-date-range-store', 'data'),
+             Output('waterfall-date-range', 'start_date'),
+             Output('waterfall-date-range', 'end_date')],
+            [Input({'type': 'waterfall-preset-btn', 'index': ALL}, 'n_clicks')],
+            [State('waterfall-agg-store', 'data'),
+             State('date-range-picker', 'start_date'),
+             State('date-range-picker', 'end_date'),
+             State('account-filter', 'value')],
+            prevent_initial_call=True
+        )
+        def handle_preset_button_click(n_clicks, aggregation, main_start_date, main_end_date, account_value):
+            """Handle preset button clicks and update date range."""
+            ctx = dash.callback_context
+            
+            if not ctx.triggered or not ctx.triggered_id:
+                raise dash.exceptions.PreventUpdate
+            
+            button_index = ctx.triggered_id['index']
+            aggregation = aggregation or 'daily'
+            
+            if main_start_date:
+                main_start_date = datetime.fromisoformat(main_start_date)
+            if main_end_date:
+                main_end_date = datetime.fromisoformat(main_end_date)
+            
+            filtered_data = self._apply_filters(account_value, main_start_date, main_end_date)
+            
+            if not filtered_data:
+                raise dash.exceptions.PreventUpdate
+            
+            latest_txn = max([t['date'] if isinstance(t['date'], datetime) else datetime.fromisoformat(t['date']) 
+                            for t in filtered_data])
+            
+            # Calculate date range based on button index (preset name)
+            start_date, end_date = self._calculate_preset_date_range(latest_txn, button_index, aggregation)
+            
+            if start_date and end_date:
+                custom_range = {'start': start_date.isoformat(), 'end': end_date.isoformat()}
+                return (custom_range, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d'))
+            else:
+                # 'all' preset
+                return ({}, None, None)
+        
+         # Income & Expenses aggregation callback
         @self.app.callback(
             [Output('income-expenses-chart', 'figure'),
              Output('income-exp-weekly-btn', 'color'),
@@ -601,10 +1193,11 @@ class FinancialDashboard:
             [Input('income-exp-weekly-btn', 'n_clicks'),
              Input('income-exp-monthly-btn', 'n_clicks'),
              Input('date-range-picker', 'start_date'),
-             Input('date-range-picker', 'end_date')],
+             Input('date-range-picker', 'end_date'),
+             Input('account-filter', 'value')],
             prevent_initial_call=False
         )
-        def update_income_expenses_chart(weekly_clicks, monthly_clicks, start_date, end_date):
+        def update_income_expenses_chart(weekly_clicks, monthly_clicks, start_date, end_date, account_value):
             """Handle income/expenses aggregation toggle and date range changes."""
             ctx = dash.callback_context
             
@@ -613,10 +1206,6 @@ class FinancialDashboard:
             if end_date:
                 end_date = datetime.fromisoformat(end_date)
             
-            filtered_data = analyzer.filter_transactions_by_date_range(
-                self.categorized_data, start_date, end_date
-            )
-            
             # Determine aggregation — default to monthly
             aggregation = 'monthly'
             if ctx.triggered:
@@ -624,25 +1213,46 @@ class FinancialDashboard:
                 if button_id == 'income-exp-weekly-btn':
                     aggregation = 'weekly'
             
-            fig = self.create_income_expenses_chart(filtered_data, aggregation)
+            # Snap start date to 1st of the month (monthly) or Monday (weekly)
+            # so we always show complete periods. Without this, a date range
+            # starting mid-month would show a partial first period whose
+            # values change depending on the filter.
+            snapped_start = start_date
+            if start_date:
+                if aggregation == 'monthly':
+                    snapped_start = start_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                else:  # weekly
+                    snapped_start = start_date - timedelta(days=start_date.weekday())
+                    snapped_start = snapped_start.replace(hour=0, minute=0, second=0, microsecond=0)
+            
+            filtered_data = self._apply_filters(account_value, snapped_start, end_date)
+            
+            # For the running balance line we need the account-filtered
+            # (but NOT date-filtered) data so we can derive the correct
+            # opening balance at the start of the visible window.
+            account_data = self._apply_filters(account_value, None, None)
+            
+            fig = self.create_income_expenses_chart(filtered_data, aggregation, account_data)
             
             weekly_color = "primary" if aggregation == 'weekly' else "outline-primary"
             monthly_color = "primary" if aggregation == 'monthly' else "outline-primary"
             
             return fig, weekly_color, monthly_color
         
-        # Callbacks for Review Other tab hierarchical categorization
+        # Callbacks for Review Uncategorized tab hierarchical categorization
         # We'll add these dynamically since we don't know how many transactions there will be
         self.setup_review_callbacks()
     
     def setup_review_callbacks(self):
-        """Setup callbacks for the enhanced Review Other functionality."""
-        
+        """Setup callbacks for the enhanced Review Uncategorized functionality."""
+        from .rule_categorizer import RuleCategorizer
+
         # Pattern-matching callback for dropdown dependencies  
         @self.app.callback(
             Output({'type': 'group-subcategory-dropdown', 'index': MATCH}, 'options'),
             Output({'type': 'group-subcategory-dropdown', 'index': MATCH}, 'disabled'),
             Output({'type': 'group-subcategory-dropdown', 'index': MATCH}, 'value'),
+            Output({'type': 'group-add-subcat-btn', 'index': MATCH}, 'disabled'),
             [Input({'type': 'group-category-dropdown', 'index': MATCH}, 'value'),
              Input('subcategory-lookup-data', 'children')],
             prevent_initial_call=True
@@ -650,153 +1260,163 @@ class FinancialDashboard:
         def update_subcategory_dropdown(category_value, subcategory_data_json):
             """Update a specific subcategory dropdown based on its category selection."""
             if not subcategory_data_json:
-                return [], True, None
-            
+                return [], True, None, True
+
             try:
                 subcategory_data = json.loads(subcategory_data_json)
-            except:
-                return [], True, None
-            
-            if category_value and category_value != 'CREATE_NEW_CATEGORY' and category_value in subcategory_data:
-                # Category selected and has subcategories
+            except Exception:
+                return [], True, None, True
+
+            if category_value and category_value in subcategory_data:
                 options = subcategory_data[category_value]
-                disabled = False
-                value = None  # Reset subcategory selection when category changes
+                return options, False, None, False
             else:
-                # No category selected or no subcategories available
-                options = []
-                disabled = True
-                value = None
-            
-            return options, disabled, value
-        
+                return [], True, None, True
+
+        # ----- Expand / collapse individual transactions within a group -----
+        @self.app.callback(
+            Output({'type': 'group-detail-collapse', 'index': MATCH}, 'is_open'),
+            Output({'type': 'group-expand-btn', 'index': MATCH}, 'children'),
+            Input({'type': 'group-expand-btn', 'index': MATCH}, 'n_clicks'),
+            State({'type': 'group-detail-collapse', 'index': MATCH}, 'is_open'),
+            prevent_initial_call=True
+        )
+        def toggle_group_detail(n_clicks, is_open):
+            if n_clicks:
+                new_state = not is_open
+                label = "▼ Hide" if new_state else "▶ Show"
+                return new_state, label
+            return is_open, "▶ Show"
+
+        # ----- Sync checklist selections → dcc.Store -----
+        @self.app.callback(
+            Output('selected-txns-store', 'data'),
+            Input({'type': 'group-checklist', 'index': ALL}, 'value'),
+            State({'type': 'group-checklist', 'index': ALL}, 'id'),
+            prevent_initial_call=True
+        )
+        def sync_checklists_to_store(values_list, ids_list):
+            result = {}
+            for comp_id, vals in zip(ids_list, values_list):
+                result[str(comp_id['index'])] = vals or []
+            return result
+
+        # ----- Select-all toggle per group -----
+        @self.app.callback(
+            Output({'type': 'group-checklist', 'index': MATCH}, 'value'),
+            Input({'type': 'group-select-all', 'index': MATCH}, 'value'),
+            State({'type': 'group-checklist', 'index': MATCH}, 'options'),
+            prevent_initial_call=True
+        )
+        def toggle_select_all(select_all, options):
+            if select_all and 'all' in select_all:
+                return [o['value'] for o in options]
+            return []
+
         # Callback for individual apply buttons
         @self.app.callback(
             [Output('review-feedback-messages', 'children'),
-             Output('tab-content', 'children')],  # Refresh the tab content
+             Output('tab-content', 'children', allow_duplicate=True)],
             [Input({'type': 'group-apply-btn', 'index': ALL}, 'n_clicks')],
-            [State({'type': 'group-category-dropdown', 'index': ALL}, 'value'),
+            [State({'type': 'group-category-dropdown', 'index': ALL}, 'id'),
+             State({'type': 'group-category-dropdown', 'index': ALL}, 'value'),
              State({'type': 'group-subcategory-dropdown', 'index': ALL}, 'value'),
+             State('group-description-store', 'data'),
+             State('group-txnids-store', 'data'),
+             State('selected-txns-store', 'data'),
              State('main-tabs', 'active_tab'),
              State('date-range-picker', 'start_date'),
-             State('date-range-picker', 'end_date')],
+             State('date-range-picker', 'end_date'),
+             State('account-filter', 'value')],
             prevent_initial_call=True
         )
-        def handle_apply_button_clicks(n_clicks_list, category_values, subcategory_values, 
-                                     active_tab, start_date, end_date):
+        def handle_apply_button_clicks(n_clicks_list, dropdown_ids, category_values, 
+                                     subcategory_values, group_descriptions,
+                                     group_txnids, selected_txns_store,
+                                     active_tab, start_date, end_date, account_value):
             """Handle apply button clicks for individual transaction groups."""
+            import dash
+            from dash import no_update
+            
             if not any(n_clicks_list) or not category_values:
                 return "", dash.no_update
             
-            # Find which button was clicked
-            import dash
-            from dash import no_update
             ctx = dash.callback_context
             if not ctx.triggered:
                 return "", no_update
             
-            button_id = ctx.triggered[0]['prop_id'].split('.')[0]
-            clicked_index = json.loads(button_id)['index']
+            # Extract the clicked button's index
+            try:
+                triggered_component = json.loads(ctx.triggered[0]['prop_id'].split('.')[0])
+                clicked_index = triggered_component.get('index')
+                
+                if clicked_index is None:
+                    return dbc.Alert("Error: Could not identify transaction group.", color="danger", duration=3000), no_update
+            except Exception as e:
+                logger.error(f"Error parsing triggered component: {e}")
+                return dbc.Alert("Error: Could not parse button click.", color="danger", duration=3000), no_update
             
             # Find the corresponding category and subcategory
             clicked_category = None
             clicked_subcategory = None
             
-            for i, (cat, subcat) in enumerate(zip(category_values, subcategory_values)):
-                if i + 1 == clicked_index:  # group_id is 1-indexed
+            for dropdown_id, cat, subcat in zip(dropdown_ids, category_values, subcategory_values):
+                if dropdown_id.get('index') == clicked_index:
                     clicked_category = cat
                     clicked_subcategory = subcat
                     break
             
             if not clicked_category:
                 return dbc.Alert("Please select a category first.", color="warning", duration=3000), no_update
-            
-            # Apply the categorization to transactions
-            success_result = self._apply_categorization(clicked_index, clicked_category, clicked_subcategory)
+
+            # Determine which txn_ids to apply to:
+            # 1. If user has selected specific transactions via checkboxes, use those
+            # 2. Otherwise, apply to all transactions in the group
+            selected = (selected_txns_store or {}).get(str(clicked_index), [])
+            all_txn_ids = (group_txnids or {}).get(str(clicked_index), [])
+            target_ids = selected if selected else all_txn_ids
+
+            if target_ids:
+                success_result = self._apply_categorization_to_txns(
+                    txn_ids=target_ids,
+                    normalized_key=None,
+                    category=clicked_category,
+                    subcategory=clicked_subcategory,
+                )
+            else:
+                # Fallback: use description-based matching (legacy path)
+                clicked_description = (group_descriptions or {}).get(str(clicked_index))
+                if not clicked_description:
+                    return dbc.Alert("Error: Could not find transaction data.", color="danger", duration=3000), no_update
+                success_result = self._apply_categorization(clicked_description, clicked_category, clicked_subcategory)
             
             if success_result['success']:
-                # Refresh the tab content to remove the applied row
                 if start_date:
                     start_date = datetime.fromisoformat(start_date)
                 if end_date:
                     end_date = datetime.fromisoformat(end_date)
                 
-                filtered_data = analyzer.filter_transactions_by_date_range(
-                    self.categorized_data, start_date, end_date
-                )
+                filtered_data = self._apply_filters(account_value, start_date, end_date)
+                new_tab_content = self.create_review_uncategorized_tab(filtered_data)
                 
-                new_tab_content = self.create_review_other_tab(filtered_data)
-                
-                category_display = clicked_category.replace('_', ' ').title()
-                subcategory_display = clicked_subcategory.replace('_', ' ').title() if clicked_subcategory else 'General'
+                category_display = self._cat_name(clicked_category)
+                subcategory_display = self._subcat_name(clicked_category, clicked_subcategory)
+                count = success_result['count']
+                scope = "selected" if selected else "all"
                 
                 feedback = dbc.Alert([
-                    html.Strong("✅ Applied Successfully!"), 
-                    f" Categorized {success_result['count']} transactions as {category_display} → {subcategory_display}. ",
-                    f"Row removed from table."
+                    html.Strong("Applied! "), 
+                    f"Categorized {count} {scope} transactions as {category_display} > {subcategory_display}."
                 ], color="success", duration=4000)
                 
                 return feedback, new_tab_content
             else:
-                feedback = dbc.Alert([
-                    html.Strong("❌ Error!"), 
-                    f" {success_result['error']}"
-                ], color="danger", duration=5000)
-                
-                return feedback, no_update
+                return dbc.Alert([
+                    html.Strong("Error: "), 
+                    f"{success_result['error']}"
+                ], color="danger", duration=5000), no_update
         
-        # Callback for retrain ML model button
-        @self.app.callback(
-            Output('bulk-action-feedback', 'children'),
-            [Input('retrain-model-btn', 'n_clicks')],
-            prevent_initial_call=True
-        )
-        def handle_retrain_model_button(n_clicks):
-            """Handle retrain ML model button clicks."""
-            if not n_clicks:
-                return ""
-            
-            try:
-                from .user_feedback import UserFeedbackManager
-                
-                # Initialize feedback manager
-                feedback_manager = UserFeedbackManager()
-                
-                # Check if we have any user corrections to train on
-                if not os.path.exists(feedback_manager.feedback_file):
-                    return dbc.Alert([
-                        html.Strong("⚠️ No Training Data"), 
-                        " No user corrections found. Apply some category changes first, then retrain the model."
-                    ], color="warning", duration=8000)
-                
-                # Retrain ML model
-                training_results = feedback_manager.retrain_ml_model()
-                
-                if 'error' in training_results:
-                    return dbc.Alert([
-                        html.Strong("❌ Training Failed"), 
-                        f" {training_results['error']}"
-                    ], color="danger", duration=8000)
-                
-                # Success message with training stats
-                accuracy = training_results.get('test_accuracy', 0)
-                train_size = training_results.get('train_size', 0)
-                
-                return dbc.Alert([
-                    html.Strong("🎉 Model Retrained Successfully!"), 
-                    html.Br(),
-                    f"Trained on {train_size} transactions",
-                    html.Br(),
-                    f"New model accuracy: {accuracy:.1%}",
-                    html.Br(),
-                    html.Small("The model will now provide better categorization suggestions.", className="text-muted")
-                ], color="success", duration=10000)
-                
-            except Exception as e:
-                return dbc.Alert([
-                    html.Strong("❌ Unexpected Error"), 
-                    f" Failed to retrain model: {str(e)}"
-                ], color="danger", duration=8000)
+        # NOTE: Retrain ML model callback removed — rule-based categorizer in use
         
         # Add transaction filtering and sorting callback
         @self.app.callback(
@@ -902,101 +1522,355 @@ class FinancialDashboard:
                 new_direction = 'desc'  # Default to descending for new columns
             
             return new_column, new_direction
-    
-    def create_category_pie_chart(self, transactions: List[Dict]) -> go.Figure:
-        """Create category spending pie chart."""
-        # Only include expenses (negative amounts)
-        expense_transactions = [t for t in transactions if t['amount'] < 0]
         
-        category_totals = {}
-        for transaction in expense_transactions:
-            category = transaction['category'].title()
-            amount = abs(transaction['amount'])
-            
-            if category not in category_totals:
-                category_totals[category] = 0
-            category_totals[category] += amount
-        
-        if not category_totals:
-            # Empty chart if no data
-            fig = go.Figure()
-            fig.add_annotation(
-                text="No expense data available",
-                xref="paper", yref="paper",
-                x=0.5, y=0.5, xanchor='center', yanchor='middle',
-                showarrow=False, font=dict(size=16)
-            )
-            return fig
-        
-        fig = px.pie(
-            values=list(category_totals.values()),
-            names=list(category_totals.keys()),
-            title="Spending by Category"
+        # =====================================================================
+        # Callbacks for Create New Category/Subcategory modals
+        # Triggered by the + buttons beside the dropdowns, not sentinel values
+        # =====================================================================
+
+        @self.app.callback(
+            Output('new-cat-modal', 'is_open'),
+            Output('new-cat-name-input', 'value'),
+            Output('new-cat-subcat-input', 'value'),
+            Input({'type': 'group-add-cat-btn', 'index': ALL}, 'n_clicks'),
+            prevent_initial_call=True
         )
-        
-        fig.update_traces(textposition='inside', textinfo='percent+label')
-        fig.update_layout(template='plotly_white')
-        
-        return fig
-    
-    def create_subcategory_pie_chart(self, transactions: List[Dict], selected_category: str = None) -> go.Figure:
-        """Create subcategory spending pie chart for a specific category or all subcategories."""
-        # Only include expenses (negative amounts)
-        expense_transactions = [t for t in transactions if t['amount'] < 0]
-        
-        # Filter by category if specified
-        if selected_category:
-            expense_transactions = [t for t in expense_transactions if t.get('category', '').lower() == selected_category.lower()]
-        
-        subcategory_totals = {}
-        for transaction in expense_transactions:
-            category = transaction.get('category', 'Unknown').title()
-            subcategory = transaction.get('subcategory', 'Unknown')
-            amount = abs(transaction['amount'])
+        def open_create_category_modal(n_clicks):
+            """Open the Create Category modal when any + button is clicked."""
+            if not any(n_clicks):
+                return False, "", ""
+            return True, "", ""
+
+        @self.app.callback(
+            Output('new-subcat-modal', 'is_open'),
+            Output('pending-subcategory-context', 'data'),
+            Output('new-subcat-category-name', 'children'),
+            Input({'type': 'group-add-subcat-btn', 'index': ALL}, 'n_clicks'),
+            State('group-category-store', 'data'),
+            prevent_initial_call=True
+        )
+        def open_create_subcategory_modal(n_clicks, group_category_data):
+            """Open the Create Subcategory modal when any + button is clicked."""
+            if not any(n_clicks):
+                return False, {}, ""
+
+            ctx = dash.callback_context
+            if not ctx.triggered:
+                return False, {}, ""
+
+            triggered_id = ctx.triggered[0]['prop_id']
+            try:
+                triggered_index = json.loads(triggered_id.split('.')[0])['index']
+            except Exception:
+                return False, {}, ""
+
+            cat_val = (group_category_data or {}).get(str(triggered_index))
+            if not cat_val:
+                return False, {}, ""
+
+            categories = RuleCategorizer.get_categories()
+            cat_display = self._cat_name(cat_val)
+            return True, {'category_key': cat_val}, f"Add to: {cat_display}"
+
+        @self.app.callback(
+            Output('group-category-store', 'data'),
+            Input({'type': 'group-category-dropdown', 'index': ALL}, 'value'),
+            State({'type': 'group-category-dropdown', 'index': ALL}, 'id'),
+            State('group-category-store', 'data'),
+            prevent_initial_call=True
+        )
+        def sync_group_category_store(cat_values, cat_ids, existing_data):
+            """Keep group-category-store in sync as the user changes category dropdowns."""
+            data = dict(existing_data or {})
+            for cat_id, cat_val in zip(cat_ids, cat_values):
+                data[str(cat_id['index'])] = cat_val
+            return data
+
+        @self.app.callback(
+            [Output('new-subcat-modal', 'is_open', allow_duplicate=True),
+             Output('new-subcat-error-msg', 'children'),
+             Output('new-subcat-name-input', 'value'),
+             Output('user-categories-store', 'data', allow_duplicate=True)],
+            [Input('new-subcat-create-btn', 'n_clicks'),
+             Input('new-subcat-cancel-btn', 'n_clicks')],
+            [State('new-subcat-modal', 'is_open'),
+             State('new-subcat-name-input', 'value'),
+             State('pending-subcategory-context', 'data')],
+            prevent_initial_call=True
+        )
+        def handle_create_subcategory_modal(create_clicks, cancel_clicks, modal_open, 
+                                          subcat_name, context_data):
+            """Handle creating a new subcategory."""
+            ctx = dash.callback_context
+            if not ctx.triggered:
+                return modal_open, "", "", {}
             
-            # Create hierarchical labels
-            if selected_category:
-                # Show just subcategories for the selected category
-                label = subcategory.title() if subcategory else 'Unknown'
+            button_id = ctx.triggered[0]['prop_id'].split('.')[0]
+            
+            # Handle cancel
+            if button_id == 'new-subcat-cancel-btn':
+                return False, "", "", {}
+            
+            # Handle create
+            if button_id == 'new-subcat-create-btn':
+                if not subcat_name or not subcat_name.strip():
+                    return True, "Please enter a subcategory name", "", {}
+                
+                category_key = context_data.get('category_key')
+                if not category_key:
+                    return True, "Error: Category not found", "", {}
+                
+                # Convert name to key (lowercase, underscores)
+                subcat_key = subcat_name.strip().lower().replace(' ', '_')
+                subcat_label = subcat_name.strip()
+                
+                # Add to user categories
+                success = RuleCategorizer.add_user_subcategory(category_key, subcat_key, subcat_label)
+                
+                if success:
+                    # Trigger refresh by updating the store
+                    return False, "", "", {'timestamp': datetime.now().isoformat()}
+                else:
+                    return True, "Error creating subcategory. Please try again.", "", {}
+            
+            return modal_open, "", "", {}
+        
+        @self.app.callback(
+            [Output('new-cat-modal', 'is_open', allow_duplicate=True),
+             Output('new-cat-error-msg', 'children'),
+             Output('new-cat-name-input', 'value', allow_duplicate=True),
+             Output('new-cat-subcat-input', 'value', allow_duplicate=True),
+             Output('user-categories-store', 'data', allow_duplicate=True)],
+            [Input('new-cat-create-btn', 'n_clicks'),
+             Input('new-cat-cancel-btn', 'n_clicks')],
+            [State('new-cat-modal', 'is_open'),
+             State('new-cat-name-input', 'value'),
+             State('new-cat-subcat-input', 'value')],
+            prevent_initial_call=True
+        )
+        def handle_create_category_modal(create_clicks, cancel_clicks, modal_open, 
+                                        cat_name, subcat_name):
+            """Handle creating a new category."""
+            ctx = dash.callback_context
+            if not ctx.triggered:
+                return modal_open, "", "", "", {}
+            
+            button_id = ctx.triggered[0]['prop_id'].split('.')[0]
+            
+            # Handle cancel
+            if button_id == 'new-cat-cancel-btn':
+                return False, "", "", "", {}
+            
+            # Handle create
+            if button_id == 'new-cat-create-btn':
+                if not cat_name or not cat_name.strip():
+                    return True, "Please enter a category name", "", subcat_name, {}
+                
+                # Convert name to key (lowercase, underscores)
+                cat_key = cat_name.strip().lower().replace(' ', '_')
+                cat_label = cat_name.strip()
+                
+                # Optional subcategory
+                subcat_key = None
+                subcat_label = None
+                if subcat_name and subcat_name.strip():
+                    subcat_key = subcat_name.strip().lower().replace(' ', '_')
+                    subcat_label = subcat_name.strip()
+                
+                # Add to user categories
+                success = RuleCategorizer.add_user_category(cat_key, cat_label, subcat_key, subcat_label)
+                
+                if success:
+                    # Trigger refresh by updating the store
+                    return False, "", "", "", {'timestamp': datetime.now().isoformat()}
+                else:
+                    return True, "Error creating category. Please try again.", "", subcat_name, {}
+            
+            return modal_open, "", "", "", {}
+
+        # =====================================================================
+        # Callbacks for Re-categorize Modal (edit from transaction table)
+        # =====================================================================
+
+        @self.app.callback(
+            Output('recat-modal', 'is_open'),
+            Output('recat-txn-id-store', 'data'),
+            Output('recat-txn-info', 'children'),
+            Output('recat-category-dropdown', 'options'),
+            Output('recat-category-dropdown', 'value'),
+            Output('recat-subcategory-dropdown', 'options'),
+            Output('recat-subcategory-dropdown', 'value'),
+            Output('recat-subcategory-dropdown', 'disabled'),
+            Input({'type': 'txn-edit-btn', 'index': ALL}, 'n_clicks'),
+            Input('recat-cancel-btn', 'n_clicks'),
+            prevent_initial_call=True,
+        )
+        def open_recat_modal(edit_clicks, cancel_clicks):
+            ctx = dash.callback_context
+            if not ctx.triggered:
+                raise dash.exceptions.PreventUpdate
+
+            prop_id = ctx.triggered[0]['prop_id']
+
+            # Cancel button
+            if 'recat-cancel-btn' in prop_id:
+                return False, None, "", [], None, [], None, True
+
+            # Edit button click
+            if not any(edit_clicks):
+                raise dash.exceptions.PreventUpdate
+
+            try:
+                comp = json.loads(prop_id.split('.')[0])
+                txn_id = comp['index']
+            except Exception:
+                raise dash.exceptions.PreventUpdate
+
+            # Find the transaction
+            txn = next((t for t in self.categorized_data if t.get('txn_id') == txn_id), None)
+            if not txn:
+                raise dash.exceptions.PreventUpdate
+
+            # Build category options
+            categories = RuleCategorizer.get_categories()
+            cat_options = sorted(
+                [{'label': self._cat_name(k), 'value': k} for k in categories if k != 'other'],
+                key=lambda x: x['label'],
+            )
+            cur_cat = txn.get('category', '')
+            cur_subcat = txn.get('subcategory', '')
+
+            subcat_options = []
+            if cur_cat and cur_cat in categories and 'subcategories' in categories[cur_cat]:
+                subcat_options = [
+                    {'label': self._subcat_name(cur_cat, sk), 'value': sk}
+                    for sk in categories[cur_cat]['subcategories']
+                ]
+
+            # Transaction info display
+            d = txn.get('date', '')
+            date_str = d.strftime('%Y-%m-%d') if hasattr(d, 'strftime') else str(d)[:10]
+            amt = txn.get('amount', 0)
+            info = html.Div([
+                html.P([html.Strong("Date: "), date_str], className="mb-1"),
+                html.P([html.Strong("Description: "), txn.get('description', '')], className="mb-1"),
+                html.P([html.Strong("Amount: "),
+                        html.Span(f"{self.currency_symbol}{abs(amt):,.2f}",
+                                  className="text-success" if amt > 0 else "text-danger")],
+                       className="mb-1"),
+                html.P([html.Strong("Current: "),
+                        f"{self._cat_name(cur_cat)} > {self._subcat_name(cur_cat, cur_subcat)}"],
+                       className="mb-0 text-muted"),
+            ])
+
+            return (True, txn_id, info, cat_options, cur_cat,
+                    subcat_options, cur_subcat, not bool(subcat_options))
+
+        @self.app.callback(
+            Output('recat-subcategory-dropdown', 'options', allow_duplicate=True),
+            Output('recat-subcategory-dropdown', 'value', allow_duplicate=True),
+            Output('recat-subcategory-dropdown', 'disabled', allow_duplicate=True),
+            Input('recat-category-dropdown', 'value'),
+            prevent_initial_call=True,
+        )
+        def update_recat_subcategory(cat_value):
+            if not cat_value:
+                return [], None, True
+            categories = RuleCategorizer.get_categories()
+            cat_data = categories.get(cat_value, {})
+            if 'subcategories' in cat_data:
+                opts = [
+                    {'label': self._subcat_name(cat_value, sk), 'value': sk}
+                    for sk in cat_data['subcategories']
+                ]
+                return opts, None, False
+            return [], None, True
+
+        @self.app.callback(
+            Output('recat-modal', 'is_open', allow_duplicate=True),
+            Output('global-recat-feedback', 'children'),
+            Output('tab-content', 'children', allow_duplicate=True),
+            Input('recat-apply-btn', 'n_clicks'),
+            State('recat-txn-id-store', 'data'),
+            State('recat-category-dropdown', 'value'),
+            State('recat-subcategory-dropdown', 'value'),
+            State('main-tabs', 'active_tab'),
+            State('date-range-picker', 'start_date'),
+            State('date-range-picker', 'end_date'),
+            State('account-filter', 'value'),
+            prevent_initial_call=True,
+        )
+        def apply_recat(n_clicks, txn_id, category, subcategory,
+                        active_tab, start_date, end_date, account_value):
+            if not n_clicks or not txn_id or not category:
+                raise dash.exceptions.PreventUpdate
+
+            result = self._apply_categorization_to_txns(
+                txn_ids=[txn_id],
+                normalized_key=None,
+                category=category,
+                subcategory=subcategory,
+            )
+
+            if result['success']:
+                if start_date:
+                    start_date = datetime.fromisoformat(start_date)
+                if end_date:
+                    end_date = datetime.fromisoformat(end_date)
+                filtered = self._apply_filters(account_value, start_date, end_date)
+
+                # Re-render whichever tab is active
+                if active_tab == "analytics":
+                    content = self.create_analytics_tab(filtered)
+                else:
+                    content = dash.no_update
+
+                cat_disp = self._cat_name(category)
+                sub_disp = self._subcat_name(category, subcategory)
+                feedback = dbc.Alert(
+                    f"Re-categorized as {cat_disp} > {sub_disp}.",
+                    color="success", duration=3000,
+                )
+                return False, feedback, content
             else:
-                # Show category -> subcategory for all
-                label = f"{category} → {subcategory.title()}" if subcategory else f"{category} → Unknown"
+                feedback = dbc.Alert(
+                    f"Error: {result['error']}", color="danger", duration=5000,
+                )
+                return True, feedback, dash.no_update
             
-            if label not in subcategory_totals:
-                subcategory_totals[label] = 0
-            subcategory_totals[label] += amount
-        
-        if not subcategory_totals:
-            # Empty chart if no data
-            fig = go.Figure()
-            fig.add_annotation(
-                text="No expense data available",
-                xref="paper", yref="paper",
-                x=0.5, y=0.5, xanchor='center', yanchor='middle',
-                showarrow=False, font=dict(size=16)
-            )
-            return fig
-        
-        # Limit to top 15 subcategories for readability
-        sorted_subcategories = sorted(subcategory_totals.items(), key=lambda x: x[1], reverse=True)
-        if len(sorted_subcategories) > 15:
-            top_subcategories = sorted_subcategories[:14]
-            other_total = sum(amount for _, amount in sorted_subcategories[14:])
-            top_subcategories.append(('Others', other_total))
-            subcategory_totals = dict(top_subcategories)
-        
-        title = f"Spending by Subcategory" + (f" - {selected_category.title()}" if selected_category else "")
-        
-        fig = px.pie(
-            values=list(subcategory_totals.values()),
-            names=list(subcategory_totals.keys()),
-            title=title
-        )
-        
-        fig.update_traces(textposition='inside', textinfo='percent+label')
-        fig.update_layout(template='plotly_white')
-        
-        return fig
+            button_id = ctx.triggered[0]['prop_id'].split('.')[0]
+            
+            # Handle cancel
+            if button_id == 'new-cat-cancel-btn':
+                return False, "", "", "", {}
+            
+            # Handle create
+            if button_id == 'new-cat-create-btn':
+                if not cat_name or not cat_name.strip():
+                    return True, "Please enter a category name", "", subcat_name, {}
+                
+                # Convert name to key (lowercase, underscores)
+                cat_key = cat_name.strip().lower().replace(' ', '_')
+                cat_label = cat_name.strip()
+                
+                # Optional subcategory
+                subcat_key = None
+                subcat_label = None
+                if subcat_name and subcat_name.strip():
+                    subcat_key = subcat_name.strip().lower().replace(' ', '_')
+                    subcat_label = subcat_name.strip()
+                
+                # Add to user categories
+                success = RuleCategorizer.add_user_category(cat_key, cat_label, subcat_key, subcat_label)
+                
+                if success:
+                    # Trigger refresh by updating the store
+                    return False, "", "", "", {'timestamp': datetime.now().isoformat()}
+                else:
+                    return True, "Error creating category. Please try again.", "", subcat_name, {}
+            
+            return modal_open, "", "", "", {}
+
     
     def create_category_trends_chart(self, transactions: List[Dict]) -> go.Figure:
         """Create category spending trends over time."""
@@ -1030,30 +1904,33 @@ class FinancialDashboard:
                 values.append(abs(category_amount) if category_amount < 0 else 0)
             
             if any(v > 0 for v in values):  # Only show categories with data
-                fig.add_trace(go.Scatter(
+                fig.add_trace(go.Bar(
                     x=months,
                     y=values,
-                    mode='lines+markers',
-                    name=category.title(),
-                    marker=dict(size=6)
+                    name=self._cat_name(category),
                 ))
         
         fig.update_layout(
             title="Monthly Spending by Category",
             xaxis_title="Month",
             yaxis_title=f"Amount ({self.currency_symbol})",
+            barmode='stack',
             hovermode='x unified',
             template='plotly_white'
         )
         
         return fig
     
-    def create_income_expenses_chart(self, filtered_data: List[Dict], aggregation: str = 'monthly') -> go.Figure:
+    def create_income_expenses_chart(self, filtered_data: List[Dict], aggregation: str = 'monthly', all_account_data: List[Dict] = None) -> go.Figure:
         """Create income/expenses bar chart with running balance line.
         
         Args:
-            filtered_data: List of transaction dicts
+            filtered_data: List of transaction dicts (date-filtered)
             aggregation: 'weekly' or 'monthly'
+            all_account_data: All transactions for the selected account(s),
+                without date filtering. Used to calculate the correct opening
+                balance for the running balance line. If None, falls back to
+                using filtered_data only.
         """
         if not filtered_data:
             fig = go.Figure()
@@ -1116,15 +1993,35 @@ class FinancialDashboard:
         income_vals  = [period_map[d]['income']   for d in x_dates]
         expense_vals = [period_map[d]['expenses'] for d in x_dates]
         
-        # Calculate running balance
-        balance_txns = [t for t in sorted_txns if t.get('balance') is not None and t.get('balance') != 0.0]
+        # Calculate running balance using the full (non-date-filtered) dataset
+        # so the balance line is consistent regardless of the visible date window.
+        ref_data = all_account_data if all_account_data else sorted_txns
+        ref_sorted = sorted(ref_data, key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
+        
+        # Find a transaction with a known bank balance to anchor the line
+        balance_txns = [t for t in ref_sorted if t.get('balance') is not None and t.get('balance') != 0.0]
         if balance_txns:
-            first_balance_txn = balance_txns[0]
-            idx = sorted_txns.index(first_balance_txn)
-            cumulative_to_first = sum(t['amount'] for t in sorted_txns[:idx + 1])
-            opening_balance = first_balance_txn['balance'] - cumulative_to_first
+            anchor = balance_txns[0]
+            # Sum all amounts from the start of ref_sorted up to and including the anchor
+            anchor_idx = ref_sorted.index(anchor)
+            cumulative_to_anchor = sum(t['amount'] for t in ref_sorted[:anchor_idx + 1])
+            account_opening = anchor['balance'] - cumulative_to_anchor
         else:
-            opening_balance = 0.0
+            account_opening = 0.0
+        
+        # Sum all transactions before the first visible period to get the
+        # balance at the start of the chart window.
+        first_period = period_dates[0] if period_dates else None
+        pre_window_sum = 0.0
+        if first_period:
+            for t in ref_sorted:
+                td = t['date'] if isinstance(t['date'], datetime) else datetime.fromisoformat(t['date'])
+                if td < first_period:
+                    pre_window_sum += t['amount']
+                else:
+                    break
+        
+        opening_balance = account_opening + pre_window_sum
         
         running_balance = []
         cumulative = opening_balance
@@ -1138,18 +2035,12 @@ class FinancialDashboard:
         y2_min = min(0.0, balance_min * 1.05)
         y2_max = balance_max * 1.05
         
-        # x-axis tick format and spacing
+        # x-axis hover format (tick spacing handled automatically by Plotly)
         blue = 'rgba(31, 119, 180, 0.9)'
         if aggregation == 'weekly':
-            tick_format = '%b %d, %y'
             hover_format = '%B %-d, %Y'
-            # Show roughly every 4 weeks to avoid crowding
-            n_weeks = len(x_dates)
-            dtick = max(1, round(n_weeks / 8)) * 7 * 24 * 3600000  # ms
         else:
-            tick_format = '%b %y'
             hover_format = '%B %Y'
-            dtick = 'M1'
         
         # Build figure with secondary y-axis
         fig = go.Figure()
@@ -1205,8 +2096,6 @@ class FinancialDashboard:
             ),
             xaxis=dict(
                 type='date',
-                tickformat=tick_format,
-                dtick=dtick,
                 tickangle=0,
                 hoverformat=hover_format,
             ),
@@ -1229,14 +2118,21 @@ class FinancialDashboard:
         
         return fig
     
-    def create_daily_waterfall_chart(self, filtered_data: List[Dict], aggregation='daily') -> go.Figure:
-        """Create traditional waterfall chart with aggregated net flows and connecting lines."""
+    def create_daily_waterfall_chart(self, filtered_data: List[Dict], aggregation='daily', custom_start=None, custom_end=None) -> go.Figure:
+        """Create traditional waterfall chart with aggregated net flows and connecting lines.
+        
+        Args:
+            filtered_data: List of transactions
+            aggregation: 'daily', 'weekly', or 'monthly'
+            custom_start: Optional custom start date for the window
+            custom_end: Optional custom end date for the window
+        """
         try:
             if not filtered_data:
                 return self._create_empty_chart("No transaction data available")
             
-            # Get 6-month window and prepare data
-            windowed_data, opening_balance = self._prepare_waterfall_data(filtered_data)
+            # Get window and prepare data
+            windowed_data, opening_balance = self._prepare_waterfall_data(filtered_data, aggregation, custom_start, custom_end)
             
             if not windowed_data:
                 return self._create_empty_chart("No transactions in the selected time window")
@@ -1246,20 +2142,40 @@ class FinancialDashboard:
             
             # Build traditional waterfall visualization
             fig = self._build_traditional_waterfall(waterfall_data, aggregation)
-            
+
             return fig
             
         except Exception as e:
             logger.error(f"Error creating waterfall chart: {e}")
             return self._create_empty_chart(f"Error processing data: {str(e)}")
     
-    def create_waterfall_chart_with_aggregation(self, filtered_data: List[Dict], aggregation='daily') -> go.Figure:
+    def create_waterfall_chart_with_aggregation(self, filtered_data: List[Dict], aggregation='daily', custom_start=None, custom_end=None) -> go.Figure:
         """Wrapper method for callback compatibility."""
-        return self.create_daily_waterfall_chart(filtered_data, aggregation)
+        return self.create_daily_waterfall_chart(filtered_data, aggregation, custom_start, custom_end)
     
-    def _prepare_waterfall_data(self, filtered_data):
-        """Prepare data window and calculate opening balance."""
-        # Get 6-month window
+    def _prepare_waterfall_data(self, filtered_data, aggregation='daily', custom_start=None, custom_end=None):
+        """Prepare data window and calculate opening balance.
+        
+        Args:
+            filtered_data: List of transactions
+            aggregation: 'daily', 'weekly', or 'monthly'
+            custom_start: Optional custom start date (datetime or string)
+            custom_end: Optional custom end date (datetime or string)
+        """
+        # Default windows per aggregation (in days)
+        DEFAULT_WINDOWS = {
+            'daily': 30,
+            'weekly': 180,
+            'monthly': 730
+        }
+        
+        # Convert string dates to datetime if needed
+        if isinstance(custom_start, str):
+            custom_start = datetime.fromisoformat(custom_start)
+        if isinstance(custom_end, str):
+            custom_end = datetime.fromisoformat(custom_end)
+        
+        # Get date range
         dates = []
         for txn in filtered_data:
             if isinstance(txn['date'], str):
@@ -1267,33 +2183,75 @@ class FinancialDashboard:
             else:
                 dates.append(txn['date'])
         
+        if not dates:
+            raise ValueError("No transaction dates available")
+        
         latest_date = max(dates)
-        six_months_ago = latest_date - timedelta(days=180)
         earliest_date = min(dates)
-        window_start = max(six_months_ago, earliest_date)
+        
+        # Determine window start
+        if custom_start:
+            window_start = custom_start
+        else:
+            window_days = DEFAULT_WINDOWS.get(aggregation, 180)
+            window_start = max(latest_date - timedelta(days=window_days), earliest_date)
+        
+        # Determine window end
+        if custom_end:
+            window_end = custom_end
+        else:
+            window_end = latest_date
         
         # Filter to window
         windowed_data = []
         for txn in filtered_data:
             txn_date = txn['date'] if isinstance(txn['date'], datetime) else datetime.fromisoformat(txn['date'])
-            if txn_date >= window_start:
+            if window_start <= txn_date <= window_end:
                 windowed_data.append(txn)
         
-        # Calculate opening balance using existing dashboard logic
-        balance_transactions = [t for t in filtered_data if t.get('balance') is not None]
-        balance_transactions.sort(key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
+        # Calculate opening balance using existing dashboard logic.
+        # In multi-account mode, balance fields are from different accounts
+        # and cannot be meaningfully compared, so we skip balance anchoring.
+        accounts = set(t.get('account', '') for t in filtered_data)
+        multi_account = len(accounts) > 1
         
-        if not balance_transactions:
-            raise ValueError("No balance data available")
-        
-        # Calculate opening balance: the balance field is an end-of-day value,
-        # so we must subtract ALL transactions up to and including the first
-        # balance transaction, not just its own amount.
-        sorted_all = sorted(filtered_data, key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
-        first_balance_txn = balance_transactions[0]
-        idx = sorted_all.index(first_balance_txn)
-        cumulative = sum(t['amount'] for t in sorted_all[:idx + 1])
-        base_opening_balance = first_balance_txn['balance'] - cumulative
+        if multi_account:
+            # Multi-account: compute opening balance per-account, then sum.
+            # Each account has its own balance field; we derive each account's
+            # opening balance independently using the same anchor logic.
+            from collections import defaultdict as _dd
+            acct_txns = _dd(list)
+            for t in filtered_data:
+                acct_txns[t.get('account', '')].append(t)
+            
+            base_opening_balance = 0.0
+            for acct, txns in acct_txns.items():
+                acct_balance_txns = [t for t in txns if t.get('balance') is not None]
+                if not acct_balance_txns:
+                    continue  # no balance data for this account — contributes 0
+                acct_sorted = sorted(txns, key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
+                acct_balance_txns.sort(key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
+                first_bal_txn = acct_balance_txns[0]
+                idx = acct_sorted.index(first_bal_txn)
+                cumulative = sum(t['amount'] for t in acct_sorted[:idx + 1])
+                acct_opening = first_bal_txn['balance'] - cumulative
+                base_opening_balance += acct_opening
+                logger.debug(f"Waterfall opening for {acct}: {acct_opening:.2f} (anchor balance={first_bal_txn['balance']}, cumulative={cumulative:.2f})")
+        else:
+            balance_transactions = [t for t in filtered_data if t.get('balance') is not None]
+            balance_transactions.sort(key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
+            
+            if not balance_transactions:
+                base_opening_balance = 0.0
+            else:
+                # Calculate opening balance: the balance field is an end-of-day value,
+                # so we must subtract ALL transactions up to and including the first
+                # balance transaction, not just its own amount.
+                sorted_all = sorted(filtered_data, key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
+                first_balance_txn = balance_transactions[0]
+                idx = sorted_all.index(first_balance_txn)
+                cumulative = sum(t['amount'] for t in sorted_all[:idx + 1])
+                base_opening_balance = first_balance_txn['balance'] - cumulative
         
         # Adjust for transactions before window
         transactions_before = []
@@ -1351,6 +2309,10 @@ class FinancialDashboard:
 
         # Sort periods chronologically
         sorted_periods = sorted(periods.items(), key=lambda x: x[1]['period_date'])
+
+        # For the first period, use the actual first transaction date as the hover label
+        # (e.g. weekly: show "September 5th 2025" not the Monday "September 1st 2025")
+        sorted_periods[0][1]['period_label'] = self._fmt_hover_date(first_txn_date, aggregation)
 
         # Compute Opening/Closing x positions just outside the data range
         first_date = sorted_periods[0][1]['period_date']
@@ -1438,8 +2400,14 @@ class FinancialDashboard:
         closing_balance = opening_balance + total_net_flow
         waterfall_data['closing_balance'] = closing_balance
 
+        # Validate closing balance against latest known balance (single-account only).
+        # In multi-account mode, balance fields come from different accounts so
+        # validation is not meaningful.
+        accounts = set(t.get('account', '') for t in transactions)
+        multi_account = len(accounts) > 1
+
         latest_balance = None
-        if transactions:
+        if not multi_account and transactions:
             sorted_txns = sorted(transactions, key=lambda x: x['date'] if isinstance(x['date'], datetime) else datetime.fromisoformat(x['date']))
             for txn in reversed(sorted_txns):
                 if txn.get('balance') is not None and txn.get('balance') != 0:
@@ -1487,36 +2455,6 @@ class FinancialDashboard:
             ),
         ))
 
-        # Evenly-spaced ticks across data range (not sampled from bar positions)
-        intermediate_dates = waterfall_data['x'][1:-1]
-        if intermediate_dates:
-            first = intermediate_dates[0]
-            last = intermediate_dates[-1]
-            span_days = (last - first).days
-
-            if aggregation == 'monthly':
-                tick_fmt = '%b %y'
-                tickvals = []
-                # Generate 1st-of-month tick positions to align with bars
-                cursor = first.replace(day=1)
-                last_1st = last.replace(day=1)
-                while cursor <= last_1st:
-                    tickvals.append(cursor)
-                    if cursor.month == 12:
-                        cursor = cursor.replace(year=cursor.year + 1, month=1)
-                    else:
-                        cursor = cursor.replace(month=cursor.month + 1)
-            else:
-                tick_fmt = '%b %d, %y'
-                n_ticks = min(12, max(4, span_days // 14))
-                tick_interval = span_days / max(n_ticks, 1)
-                tickvals = [first + timedelta(days=round(i * tick_interval)) for i in range(n_ticks + 1)]
-
-            ticktext = [d.strftime(tick_fmt) for d in tickvals]
-        else:
-            tickvals = []
-            ticktext = []
-
         fig.update_layout(
             template='plotly_white',
             hovermode='closest',
@@ -1530,11 +2468,7 @@ class FinancialDashboard:
             ),
             xaxis=dict(
                 type='date',
-                tickmode='array',
-                tickvals=tickvals,
-                ticktext=ticktext,
                 tickangle=0,
-                hoverformat='%b %d, %Y',
             ),
             yaxis=dict(
                 tickprefix=self.currency_symbol,
@@ -1559,155 +2493,281 @@ class FinancialDashboard:
         )
         return fig
     
+    def _normalize_for_grouping(self, description: str) -> str:
+        """
+        Normalize a transaction description for grouping.
+        
+        Removes case sensitivity and punctuation differences, allowing
+        'VINCENT'S CLUB' and 'Vincents Club' to be treated as the same
+        group while keeping 'VOI UK' and 'VOI TECHNOLOGY UK' separate.
+        
+        Args:
+            description: Raw transaction description
+            
+        Returns:
+            Normalized key (lowercase, no punctuation, collapsed whitespace)
+        """
+        import re
+        desc = description.lower().strip()
+        # Remove all non-alphanumeric characters except spaces
+        desc = re.sub(r"[^\w\s]", "", desc)
+        # Collapse multiple spaces into single space
+        desc = re.sub(r"\s+", " ", desc).strip()
+        return desc
+    
     def _get_smart_category_suggestions(self, description_lower):
-        """Smart category suggestions based on keywords and patterns."""
-        
-        # Food & Drink keywords and patterns
-        food_keywords = [
-            # Cafes and food places
-            'cafe', 'coffee', 'coffe', 'starbucks', 'costa', 'pret', 'nero',
-            'restaurant', 'pizz', 'burger', 'mcdonald', 'kfc', 'subway',
-            'takeaway', 'chippy', 'fish shop', 'indian', 'chinese', 'thai',
-            # University/college food services
-            'college', 'university', 'uni ', 'campus', 'refectory', 'canteen',
-            'magdalen', 'oxford', 'cambridge', 'dining', 'hall', 'lodge',
-            # General food terms
-            'food', 'lunch', 'dinner', 'breakfast', 'meal', 'eating',
-            'sandwich', 'snack', 'bakery', 'deli', 'grocery',
-            # Supermarkets
-            'tesco', 'sainsbury', 'asda', 'morrisons', 'aldi', 'lidl',
-            'waitrose', 'marks spencer', 'co-op', 'iceland'
-        ]
-        
-        # Transport keywords
-        transport_keywords = [
-            'petrol', 'fuel', 'diesel', 'bp ', 'shell', 'esso', 'texaco',
-            'train', 'railway', 'bus', 'taxi', 'uber', 'lyft', 'parking',
-            'ticket', 'travel', 'journey', 'station', 'airport'
-        ]
-        
-        # Shopping keywords
-        shopping_keywords = [
-            'amazon', 'ebay', 'argos', 'currys', 'john lewis', 'next',
-            'h&m', 'zara', 'primark', 'boots', 'superdrug', 'wilko'
-        ]
-        
-        # Bills & Utilities keywords
-        utilities_keywords = [
-            'electric', 'gas', 'water', 'council tax', 'internet', 'broadband',
-            'mobile', 'phone', 'vodafone', 'ee ', 'o2', 'three', 'bt ',
-            'sky', 'virgin', 'tv licence', 'netflix', 'spotify'
-        ]
-        
-        # Healthcare keywords
-        healthcare_keywords = [
-            'pharmacy', 'chemist', 'doctor', 'dentist', 'hospital', 'nhs',
-            'medical', 'prescription', 'optician', 'health'
-        ]
-        
-        # Check for food & drink patterns
-        for keyword in food_keywords:
-            if keyword in description_lower:
-                # Determine subcategory based on actual config structure
-                if any(k in description_lower for k in ['cafe', 'coffee', 'coffe', 'starbucks', 'costa', 'pret']):
-                    return 'food_drink', 'cafe'
-                elif any(k in description_lower for k in ['college', 'university', 'magdalen', 'oxford', 'cambridge', 'campus']):
-                    return 'food_drink', 'restaurant'
-                elif any(k in description_lower for k in ['tesco', 'sainsbury', 'asda', 'morrisons', 'aldi', 'lidl']):
-                    return 'groceries', 'tesco' if 'tesco' in description_lower else 'other_grocery'
-                elif any(k in description_lower for k in ['restaurant', 'dining', 'takeaway', 'pizz', 'burger']):
-                    return 'food_drink', 'restaurant'
-                else:
-                    return 'groceries', 'other_grocery'
-        
-        # Check for transport patterns (only if not food)
-        for keyword in transport_keywords:
-            if keyword in description_lower:
-                if any(k in description_lower for k in ['petrol', 'fuel', 'diesel', 'bp', 'shell', 'esso']):
-                    return 'transportation', 'fuel'
-                elif any(k in description_lower for k in ['train', 'railway', 'bus', 'ticket']):
-                    return 'transportation', 'public_transport'
-                elif any(k in description_lower for k in ['taxi', 'uber', 'lyft']):
-                    return 'transportation', 'taxi'
-                else:
-                    return 'transportation', 'other_transport'
-        
-        # Check for shopping patterns
-        for keyword in shopping_keywords:
-            if keyword in description_lower:
-                if 'amazon' in description_lower:
-                    return 'shopping', 'amazon'
-                else:
-                    return 'shopping', 'other_retail'
-        
-        # Check for utilities patterns
-        for keyword in utilities_keywords:
-            if keyword in description_lower:
-                if any(k in description_lower for k in ['electric', 'gas', 'water']):
-                    return 'utilities', 'electricity'
-                elif any(k in description_lower for k in ['mobile', 'phone', 'vodafone', 'ee', 'o2']):
-                    return 'utilities', 'mobile'
-                elif any(k in description_lower for k in ['internet', 'broadband', 'bt', 'sky', 'virgin']):
-                    return 'utilities', 'internet'
-                else:
-                    return 'bills', 'services'
-        
-        # Check for healthcare patterns
-        for keyword in healthcare_keywords:
-            if keyword in description_lower:
-                return 'healthcare', 'medical'
-        
+        """Smart category suggestions based on keywords and patterns.
+
+        Returns (category_key, subcategory_key) tuples that match the real
+        taxonomy defined in rule_categorizer.py CATEGORIES, or None if no
+        confident match is found.
+        """
+        d = description_lower
+
+        # --- Supermarkets (check before food_drink to avoid misclassifying) ---
+        if any(k in d for k in ['tesco', 'sainsbury', 'asda', 'morrisons', 'aldi',
+                                  'lidl', 'waitrose', 'marks spencer', 'm&s food',
+                                  'co-op', 'coop', 'iceland', 'londis']):
+            if 'tesco' in d:             return 'supermarkets', 'tesco'
+            if 'sainsbury' in d:         return 'supermarkets', 'sainsburys'
+            if 'aldi' in d:              return 'supermarkets', 'aldi'
+            if 'lidl' in d:              return 'supermarkets', 'lidl'
+            if 'morrisons' in d:         return 'supermarkets', 'morrisons'
+            if 'asda' in d:              return 'supermarkets', 'asda'
+            if 'waitrose' in d:          return 'supermarkets', 'waitrose'
+            if 'marks spencer' in d or 'm&s' in d: return 'supermarkets', 'ms_food'
+            if 'co-op' in d or 'coop' in d:        return 'supermarkets', 'coop'
+            if 'londis' in d:            return 'supermarkets', 'londis'
+            return 'supermarkets', 'other_supermarket'
+
+        # --- Food & Drink ---
+        cafe_kw     = ['cafe', 'coffee', 'starbucks', 'costa', 'pret', 'nero',
+                       'knoops', 'horsebox']
+        pub_kw      = ['pub', 'bar', 'inn', 'tavern', 'brewery', 'ale', 'beer',
+                       'wetherspoon', 'arms', 'the swan', 'the anchor', 'the bull',
+                       'the red lion', 'the white hart']
+        takeaway_kw = ['deliveroo', 'just eat', 'uber eats', 'takeaway',
+                       'dominos', 'pizza hut', 'kebab', 'chippy']
+        restaurant_kw = ['restaurant', 'dining', 'nandos', 'wagamama', 'burger',
+                         'mcdonald', 'kfc', 'subway', 'pizza', 'sushi', 'thai',
+                         'indian', 'chinese', 'curry', 'shawarma', 'wasabi',
+                         'franco manca', 'honest burger', 'itsu']
+
+        if any(k in d for k in cafe_kw):
+            return 'food_drink', 'cafes'
+        if any(k in d for k in pub_kw):
+            return 'food_drink', 'pubs_bars'
+        if any(k in d for k in takeaway_kw):
+            return 'food_drink', 'takeaways'
+        if any(k in d for k in restaurant_kw):
+            return 'food_drink', 'restaurants'
+        if any(k in d for k in ['food', 'lunch', 'dinner', 'breakfast', 'meal',
+                                  'sandwich', 'bakery', 'deli', 'eatery', 'snack']):
+            return 'food_drink', 'other_food'
+
+        # --- Transport ---
+        if any(k in d for k in ['petrol', 'fuel', 'diesel', 'shell', 'esso',
+                                  'texaco', 'gulf', 'bp ']):
+            return 'transport', 'fuel'
+        if any(k in d for k in ['uber', 'bolt', 'freenow', 'addison lee',
+                                  'taxi', 'cab ']):
+            return 'transport', 'taxi'
+        if any(k in d for k in ['tfl', 'transport for london', 'trainline',
+                                  'railway', 'gwr', 'lner', 'avanti', 'southeastern',
+                                  'southern rail', 'rail', 'train']):
+            return 'transport', 'train'
+        if any(k in d for k in ['parking', 'ncp', 'ringgo', 'ringo']):
+            return 'transport', 'parking'
+        if any(k in d for k in ['bike', 'bicycle', 'cycle']):
+            return 'transport', 'bike'
+        if any(k in d for k in ['hertz', 'avis', 'enterprise', 'rent a car']):
+            return 'transport', 'rental'
+
+        # --- Shopping ---
+        if 'amazon' in d or 'amzn' in d:
+            return 'shopping', 'amazon'
+        if any(k in d for k in ['primark', 'h&m', 'zara', 'next ', 'tkmaxx',
+                                  'tk maxx', 'gap ', 'uniqlo']):
+            return 'shopping', 'clothing'
+        if any(k in d for k in ['currys', 'pc world', 'apple store', 'apple.com']):
+            return 'shopping', 'electronics'
+        if any(k in d for k in ['argos', 'john lewis', 'ikea', 'wilko',
+                                  'home bargains', 'b&m']):
+            return 'shopping', 'general_retail'
+
+        # --- Bills & Utilities ---
+        if any(k in d for k in ['british gas', 'edf', 'octopus', 'eon ',
+                                  'bulb', 'utilita', 'energy']):
+            return 'bills_utilities', 'energy'
+        if any(k in d for k in ['thames water', 'severn trent', 'anglian water',
+                                  'united utilities', 'water']):
+            return 'bills_utilities', 'water'
+        if any(k in d for k in ['vodafone', 'ee limited', 'o2 ', 'three ',
+                                  'giffgaff', 'virgin mobile']):
+            return 'bills_utilities', 'phone'
+        if any(k in d for k in ['broadband', 'bt ', 'sky ', 'virgin media',
+                                  'talktalk', 'plusnet']):
+            return 'bills_utilities', 'broadband'
+        if 'tv licence' in d or 'tvlicence' in d:
+            return 'bills_utilities', 'tv_licence'
+        if 'council tax' in d:
+            return 'housing', 'council_tax'
+
+        # --- Subscriptions ---
+        if any(k in d for k in ['netflix', 'spotify', 'disney', 'apple tv',
+                                  'amazon prime', 'now tv', 'youtube premium']):
+            return 'subscriptions', 'streaming'
+        if any(k in d for k in ['pure gym', 'david lloyd', 'gym', 'fitness']):
+            return 'subscriptions', 'gym'
+        if any(k in d for k in ['google play', 'apple.com/bill', 'app store']):
+            return 'subscriptions', 'apps'
+
+        # --- Health & Personal ---
+        if any(k in d for k in ['pharmacy', 'chemist', 'boots', 'lloyds pharmacy',
+                                  'superdrug', 'prescription']):
+            return 'health_personal', 'pharmacy'
+        if any(k in d for k in ['dentist', 'dental', 'bupa dental']):
+            return 'health_personal', 'dentist'
+        if any(k in d for k in ['optician', 'specsavers', 'vision express']):
+            return 'health_personal', 'optician'
+        if any(k in d for k in ['barber', 'hairdress', 'salon', 'haircut']):
+            return 'health_personal', 'hairdresser'
+        if any(k in d for k in ['doctor', 'hospital', 'nhs', 'medical', 'clinic',
+                                  'physio', 'nuffield']):
+            return 'health_personal', 'other_health'
+
+        # --- Entertainment ---
+        if any(k in d for k in ['odeon', 'vue', 'cineworld', 'cinema', 'picturehouse']):
+            return 'entertainment', 'cinema'
+        if any(k in d for k in ['ticketmaster', 'eventbrite', 'skiddle', 'seetickets']):
+            return 'entertainment', 'events'
+        if any(k in d for k in ['golf', 'tennis', 'squash', 'football', 'cricket',
+                                  'rugby', 'swimming', 'sport']):
+            return 'entertainment', 'sports'
+
+        # --- Travel ---
+        if any(k in d for k in ['hotel', 'airbnb', 'booking.com', 'hotels.com']):
+            return 'travel_holidays', 'hotels'
+        if any(k in d for k in ['ryanair', 'easyjet', 'british airways', 'flight',
+                                  'heathrow', 'gatwick', 'stansted']):
+            return 'travel_holidays', 'flights'
+
         return None
     
-    def _apply_categorization(self, group_index, category, subcategory):
-        """Apply categorization to a specific group of transactions."""
+    def _apply_categorization(self, normalized_key, category, subcategory):
+        """Apply categorization to all transactions matching the normalised description.
+        
+        Args:
+            normalized_key: The normalised description key to match on
+            category: New category to apply
+            subcategory: New subcategory to apply
+        """
+        return self._apply_categorization_to_txns(
+            txn_ids=None,
+            normalized_key=normalized_key,
+            category=category,
+            subcategory=subcategory,
+            only_uncategorized=True,
+        )
+
+    def _apply_categorization_to_txns(self, txn_ids, normalized_key, category,
+                                       subcategory, only_uncategorized=False):
+        """Apply categorization to specific transactions or a description group.
+
+        Two modes:
+        * **By txn_ids** (when *txn_ids* is a non-empty list): override the
+          exact transactions listed, regardless of their current category.
+        * **By normalised description** (when *txn_ids* is ``None``/empty):
+          match on ``_normalize_for_grouping(description) == normalized_key``
+          and optionally restrict to uncategorized transactions.
+
+        Both modes persist:
+        1. Per-transaction overrides (survive reprocessing, highest priority)
+        2. Description-level corrections in ``user_feedback.json`` (auto-
+           categorise future transactions with the same description)
+        3. Updated ``all_categorized_transactions.json``
+        """
         try:
-            # We need to find transactions by their description since group_index 
-            # corresponds to the order they appear in the Review Other tab
-            
-            # Get other transactions to find the matching group
-            other_transactions = [t for t in self.categorized_data if t.get('category', '').lower() == 'other']
-            
-            if not other_transactions:
-                return {'success': False, 'error': 'No other transactions found'}
-            
-            # Group by description
-            from collections import defaultdict
-            desc_groups = defaultdict(list)
-            for txn in other_transactions:
-                desc = txn['description'].strip()
-                desc_groups[desc].append(txn)
-            
-            # Sort groups by frequency (same as in UI)
-            sorted_groups = sorted(desc_groups.items(), key=lambda x: len(x[1]), reverse=True)
-            
-            # Find the group corresponding to the clicked index
-            if group_index > len(sorted_groups):
-                return {'success': False, 'error': 'Invalid group index'}
-            
-            target_description, target_transactions = sorted_groups[group_index - 1]  # group_index is 1-based
-            
-            # Update all transactions in this group
-            updated_count = 0
-            for txn in target_transactions:
-                # Find the transaction in the main data and update it
-                for i, main_txn in enumerate(self.categorized_data):
-                    if (main_txn['description'] == txn['description'] and 
-                        main_txn['amount'] == txn['amount'] and
-                        main_txn['date'] == txn['date']):
-                        
-                        self.categorized_data[i]['category'] = category
-                        self.categorized_data[i]['subcategory'] = subcategory or 'unknown'
-                        updated_count += 1
-                        break
-            
-            if updated_count > 0:
-                # Save the updated data back to file
-                self._save_categorized_data()
-                return {'success': True, 'count': updated_count}
+            targets = []
+            raw_descriptions_seen = set()
+
+            if txn_ids:
+                id_set = set(txn_ids)
+                for t in self.categorized_data:
+                    if t.get('txn_id') in id_set:
+                        targets.append(t)
+                        raw_descriptions_seen.add(t.get('description', '').strip())
             else:
-                return {'success': False, 'error': 'No transactions were updated'}
-                
+                for t in self.categorized_data:
+                    if only_uncategorized and t.get('category', '').lower() not in ('other', 'uncategorized'):
+                        continue
+                    raw_desc = t.get('description', '').strip()
+                    if self._normalize_for_grouping(raw_desc) == normalized_key:
+                        targets.append(t)
+                        raw_descriptions_seen.add(raw_desc)
+
+            if not targets:
+                return {'success': False, 'error': 'No matching transactions found'}
+
+            # ------ mutate in-memory + build override batch ------
+            override_batch = []
+            corrections_to_save = []
+            saved_raw_descriptions = set()
+
+            for txn in targets:
+                orig_cat = txn.get('category', 'other')
+                orig_subcat = txn.get('subcategory', 'unknown')
+
+                txn['category'] = category
+                txn['subcategory'] = subcategory or 'unknown'
+                txn['categorization_method'] = 'user_override'
+                txn['user_corrected'] = True
+                txn['correction_timestamp'] = datetime.now().isoformat()
+
+                # Per-transaction override
+                if txn.get('txn_id'):
+                    override_batch.append({
+                        'txn_id': txn['txn_id'],
+                        'category': category,
+                        'subcategory': subcategory or 'unknown',
+                        'original_category': str(orig_cat),
+                        'original_subcategory': str(orig_subcat),
+                    })
+
+                # Description-level correction (one per distinct raw description)
+                raw_desc = txn.get('description', '').strip()
+                if raw_desc not in saved_raw_descriptions:
+                    txn_date = txn.get('date', '')
+                    txn_date_str = txn_date.isoformat() if isinstance(txn_date, datetime) else str(txn_date or '')
+                    corrections_to_save.append({
+                        'description': raw_desc,
+                        'original_category': str(orig_cat),
+                        'original_subcategory': str(orig_subcat),
+                        'new_category': str(category),
+                        'new_subcategory': str(subcategory or 'unknown'),
+                        'date': txn_date_str,
+                        'amount': txn.get('amount', 0),
+                    })
+                    saved_raw_descriptions.add(raw_desc)
+
+            # ------ persist ------
+            self._save_categorized_data()
+
+            # Per-transaction overrides
+            if override_batch and hasattr(self, '_override_store'):
+                self._override_store.set_batch(override_batch)
+                self._override_store.save()
+
+            # Description-level corrections (user_feedback.json)
+            try:
+                from .user_feedback import UserFeedbackManager
+                feedback_manager = UserFeedbackManager()
+                feedback_manager.save_user_corrections(corrections_to_save)
+            except Exception as e:
+                logger.warning(f"Could not persist description-level corrections: {e}")
+
+            return {'success': True, 'count': len(targets)}
+
         except Exception as e:
             logger.error(f"Error applying categorization: {e}")
             return {'success': False, 'error': f'Error: {str(e)}'}
@@ -1828,14 +2888,15 @@ class FinancialDashboard:
             amount_str = f"{self.currency_symbol}{abs(amount):,.2f}"
             
             # Enhanced category display with subcategory
-            category = transaction.get('category', 'unknown').title()
-            subcategory = transaction.get('subcategory', '')
+            cat_key = transaction.get('category', 'unknown')
+            subcat_key = transaction.get('subcategory', '')
+            category = self._cat_name(cat_key)
             
-            if subcategory and subcategory.lower() != 'unknown':
+            if subcat_key and subcat_key.lower() != 'unknown':
                 category_display = html.Div([
                     html.Strong(category),
                     html.Br(),
-                    html.Small(subcategory.title(), className="text-muted")
+                    html.Small(self._subcat_name(cat_key, subcat_key), className="text-muted")
                 ])
             else:
                 category_display = html.Strong(category)
@@ -1870,7 +2931,21 @@ class FinancialDashboard:
             
             # Get payment method display
             payment_method_display = self.get_payment_method_display(transaction)
-            
+
+            # Edit button for re-categorization (only if txn_id exists)
+            txn_id = transaction.get('txn_id', '')
+            if txn_id:
+                edit_btn = dbc.Button(
+                    "edit",
+                    id={'type': 'txn-edit-btn', 'index': txn_id},
+                    size="sm", color="link", className="p-0 ms-1",
+                    style={'fontSize': '0.75em'},
+                )
+                cat_cell = html.Div([category_display, edit_btn],
+                                    className="d-flex align-items-start justify-content-between")
+            else:
+                cat_cell = category_display
+
             row = html.Tr([
                 html.Td(
                     transaction['date'].strftime('%b %d, %Y'),
@@ -1878,7 +2953,7 @@ class FinancialDashboard:
                 ),
                 html.Td(payment_method_display, className="text-nowrap"),
                 html.Td(description_display),
-                html.Td(category_display),
+                html.Td(cat_cell),
                 html.Td(amount_str, className=f"{amount_class} text-end text-nowrap")
             ])
             rows.append(row)
@@ -1942,14 +3017,8 @@ class FinancialDashboard:
         # Income & Expenses chart (callback-driven with weekly/monthly toggle)
         income_expenses_fig = self.create_income_expenses_chart(filtered_data, 'monthly')
         
-        # Category pie chart
-        category_pie_fig = self.create_category_pie_chart(filtered_data)
-        
         # Category trends chart
         category_trends_fig = self.create_category_trends_chart(filtered_data)
-        
-        # Subcategory pie chart 
-        subcategory_pie_fig = self.create_subcategory_pie_chart(filtered_data)
         
         # Daily waterfall chart
         daily_waterfall_fig = self.create_daily_waterfall_chart(filtered_data)
@@ -1985,15 +3054,7 @@ class FinancialDashboard:
                             dcc.Graph(id="income-expenses-chart", figure=income_expenses_fig)
                         ])
                     ])
-                ], width=6),
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardHeader("Spending by Category"),
-                        dbc.CardBody([
-                            dcc.Graph(figure=category_pie_fig)
-                        ])
-                    ])
-                ], width=6),
+                ], width=12),
             ], className="mb-4"),
             
             dbc.Row([
@@ -2004,41 +3065,58 @@ class FinancialDashboard:
                             dcc.Graph(figure=category_trends_fig)
                         ])
                     ])
-                ], width=6),
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardHeader("Spending by Subcategory"),
-                        dbc.CardBody([
-                            dcc.Graph(figure=subcategory_pie_fig)
-                        ])
-                    ])
-                ], width=6),
+                ], width=12),
             ], className="mb-4"),
             
             # Daily waterfall chart - full width
-            dbc.Row([
-                dbc.Col([
-                    dbc.Card([
-                        dbc.CardHeader([
-                            dbc.Row([
-                                dbc.Col([
-                                    html.H5("Transaction Waterfall", className="mb-0")
-                                ], width=8),
-                                dbc.Col([
-                                    dbc.ButtonGroup([
-                                        dbc.Button("Daily", id="waterfall-daily-btn", color="primary", size="sm", n_clicks=0),
-                                        dbc.Button("Weekly", id="waterfall-weekly-btn", color="outline-primary", size="sm", n_clicks=0), 
-                                        dbc.Button("Monthly", id="waterfall-monthly-btn", color="outline-primary", size="sm", n_clicks=0)
-                                    ], size="sm", className="float-end")
-                                ], width=4)
-                            ])
-                        ]),
-                        dbc.CardBody([
-                            dcc.Graph(id="daily-waterfall-chart", figure=daily_waterfall_fig)
-                        ])
-                    ])
-                ], width=12),
-            ], className="mb-4"),
+             dbc.Row([
+                 dbc.Col([
+                     dbc.Card([
+                         dbc.CardHeader([
+                             dbc.Row([
+                                 dbc.Col([
+                                     html.H5("Transaction Waterfall", className="mb-0")
+                                 ], width=8),
+                                 dbc.Col([
+                                     dbc.ButtonGroup([
+                                         dbc.Button("Daily", id="waterfall-daily-btn", color="primary", size="sm", n_clicks=0),
+                                         dbc.Button("Weekly", id="waterfall-weekly-btn", color="outline-primary", size="sm", n_clicks=0), 
+                                         dbc.Button("Monthly", id="waterfall-monthly-btn", color="outline-primary", size="sm", n_clicks=0)
+                                     ], size="sm", className="float-end")
+                                 ], width=4)
+                             ])
+                         ]),
+                          dbc.CardBody([
+                              # Date range preset buttons - Dynamic based on aggregation
+                              dbc.Row([
+                                  dbc.Col([
+                                      html.Label("Quick Range:", className="fw-bold"),
+                                      html.Div(id='waterfall-preset-buttons')
+                                  ], width=8),
+                                  dbc.Col([], width=4)  # Spacer for alignment
+                              ], className="mb-3"),
+                              
+                              # Custom date range picker
+                              dbc.Row([
+                                  dbc.Col([
+                                      html.Label("Custom Range:", className="fw-bold"),
+                                      dcc.DatePickerRange(
+                                          id='waterfall-date-range',
+                                          display_format='YYYY-MM-DD',
+                                          style={'marginLeft': '8px'}
+                                      )
+                                  ], width=12),
+                              ], className="mb-3"),
+                              
+                              dcc.Graph(id="daily-waterfall-chart", figure=daily_waterfall_fig),
+                              
+                              # Store for current aggregation type and date range
+                              dcc.Store(id='waterfall-agg-store', data='daily'),
+                              dcc.Store(id='waterfall-date-range-store', data={})
+                          ])
+                     ])
+                 ], width=12),
+             ], className="mb-4"),
             
             # Transaction table with search functionality
             dbc.Row([
@@ -2072,7 +3150,7 @@ class FinancialDashboard:
                                             {"label": "Income Only", "value": "income"},
                                             {"label": "Expenses Only", "value": "expenses"}
                                         ] + [
-                                            {"label": cat.title(), "value": cat} 
+                                            {"label": self._cat_name(cat), "value": cat} 
                                             for cat in sorted(set(t.get('category', 'unknown') for t in filtered_data))
                                         ],
                                         value="all",
@@ -2107,442 +3185,495 @@ class FinancialDashboard:
         ])
     
     def create_categories_tab(self, filtered_data):
-        """Create the Categories tab with category and subcategory visualizations."""
+        """Create the Categories tab with monthly stacked bar charts.
+
+        Shows spending AND income broken down by category per month.
+        Each category is a separate trace that can be toggled via the Plotly legend.
+        Below the main chart, individual subcategory charts per category are shown.
+        """
         from collections import defaultdict
-        
-        # Aggregate data by categories and subcategories
-        category_totals = defaultdict(float)
-        subcategory_totals = defaultdict(lambda: defaultdict(float))
-        
-        for transaction in filtered_data:
-            category = transaction.get('category', 'other')
-            subcategory = transaction.get('subcategory', 'unknown')
-            amount = abs(transaction.get('amount', 0))  # Use absolute values for expense visualization
-            
-            # Skip income transactions for expense analysis (focus on spending)
-            if transaction.get('amount', 0) > 0:
+
+        if not filtered_data:
+            return dbc.Alert("No transaction data available for the selected period.", color="info")
+
+        # ----- aggregate by (month, category) for both income and expenses -----
+        monthly_expense_cat = defaultdict(lambda: defaultdict(float))
+        monthly_income_cat = defaultdict(lambda: defaultdict(float))
+        monthly_expense_subcat = defaultdict(lambda: defaultdict(float))
+        monthly_income_subcat = defaultdict(lambda: defaultdict(float))
+        expense_cat_totals = defaultdict(float)
+        income_cat_totals = defaultdict(float)
+
+        for t in filtered_data:
+            d = t.get('date', '')
+            month_key = d.strftime('%Y-%m') if hasattr(d, 'strftime') else str(d)[:7]
+            cat = t.get('category', 'uncategorized')
+            subcat = t.get('subcategory', 'unknown')
+            amt = t['amount']
+            if amt < 0:
+                monthly_expense_cat[month_key][cat] += abs(amt)
+                monthly_expense_subcat[month_key][f"{cat}|{subcat}"] += abs(amt)
+                expense_cat_totals[cat] += abs(amt)
+            else:
+                monthly_income_cat[month_key][cat] += amt
+                monthly_income_subcat[month_key][f"{cat}|{subcat}"] += amt
+                income_cat_totals[cat] += amt
+
+        all_months = sorted(set(list(monthly_expense_cat.keys()) + list(monthly_income_cat.keys())))
+
+        # ----- MAIN: combined monthly spending + income stacked bar chart -----
+        # Spending is positive (stacked upwards), income is negative (stacked downwards)
+        top_expense_cats = [c for c, _ in sorted(expense_cat_totals.items(), key=lambda x: x[1], reverse=True)]
+        top_income_cats = [c for c, _ in sorted(income_cat_totals.items(), key=lambda x: x[1], reverse=True)]
+
+        main_fig = go.Figure()
+
+        # Expense traces (positive)
+        for cat in top_expense_cats:
+            values = [monthly_expense_cat[m].get(cat, 0) for m in all_months]
+            main_fig.add_trace(go.Bar(
+                x=all_months, y=values,
+                name=self._cat_name(cat),
+                hovertemplate=(
+                    f"<b>{self._cat_name(cat)}</b><br>"
+                    "Month: %{x}<br>"
+                    f"Spent: {self.currency_symbol}%{{y:,.2f}}<extra></extra>"
+                ),
+            ))
+
+        # Income traces (negative direction)
+        for cat in top_income_cats:
+            raw_values = [monthly_income_cat[m].get(cat, 0) for m in all_months]
+            neg_values = [-v for v in raw_values]
+            main_fig.add_trace(go.Bar(
+                x=all_months, y=neg_values,
+                name=f"{self._cat_name(cat)} (income)",
+                marker_pattern_shape="/",
+                hovertemplate=(
+                    f"<b>{self._cat_name(cat)} (income)</b><br>"
+                    "Month: %{x}<br>"
+                    f"Received: {self.currency_symbol}%{{customdata:,.2f}}<extra></extra>"
+                ),
+                customdata=raw_values,
+            ))
+
+        main_fig.update_layout(
+            barmode='relative',
+            xaxis_title='Month',
+            yaxis_title=f'Amount ({self.currency_symbol})',
+            yaxis_tickformat=f'{self.currency_symbol},.0f',
+            template='plotly_white',
+            height=550,
+            legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1),
+        )
+
+        # ----- PER-CATEGORY subcategory charts (half-width, two per row) -----
+        subcat_cards = []
+        # Combine expense + income categories, ordered by total magnitude
+        all_cats_magnitude = defaultdict(float)
+        for cat, total in expense_cat_totals.items():
+            all_cats_magnitude[cat] += total
+        for cat, total in income_cat_totals.items():
+            all_cats_magnitude[cat] += total
+        ordered_cats = [c for c, _ in sorted(all_cats_magnitude.items(), key=lambda x: x[1], reverse=True)]
+
+        for cat in ordered_cats:
+            # Gather subcategory data for this category (both expense and income)
+            sub_keys_expense = sorted(set(
+                k for m in all_months for k in monthly_expense_subcat[m]
+                if k.startswith(f"{cat}|")
+            ))
+            sub_keys_income = sorted(set(
+                k for m in all_months for k in monthly_income_subcat[m]
+                if k.startswith(f"{cat}|")
+            ))
+
+            if not sub_keys_expense and not sub_keys_income:
                 continue
-                
-            category_totals[category] += amount
-            subcategory_totals[category][subcategory] += amount
-        
-        # Create main category bar chart
-        category_names = list(category_totals.keys())
-        category_amounts = list(category_totals.values())
-        
-        # Sort by amount descending
-        category_data = sorted(zip(category_names, category_amounts), key=lambda x: x[1], reverse=True)
-        sorted_categories, sorted_amounts = zip(*category_data) if category_data else ([], [])
-        
-        # Create category bar chart
-        category_fig = px.bar(
-            x=list(sorted_categories),
-            y=list(sorted_amounts),
-            title="Spending by Category",
-            labels={'x': 'Category', 'y': f'Total Amount ({self.currency_symbol})'},
-            color=list(sorted_amounts),
-            color_continuous_scale='viridis'
-        )
-        
-        category_fig.update_layout(
-            title_font_size=18,
-            showlegend=False,
-            height=400,
-            template='plotly_white'
-        )
-        
-        # Format category labels
-        category_fig.update_xaxes(
-            tickangle=45,
-            title="Category"
-        )
-        category_fig.update_yaxes(
-            title=f"Amount ({self.currency_symbol})",
-            tickformat=f'{self.currency_symbol},.0f'
-        )
-        
-        # Create subcategory charts for each category
-        subcategory_charts = []
-        
-        for category in sorted_categories[:8]:  # Show top 8 categories to avoid overcrowding
-            if category in subcategory_totals and len(subcategory_totals[category]) > 1:
-                subcat_data = subcategory_totals[category]
-                
-                # Sort subcategories by amount
-                subcat_items = sorted(subcat_data.items(), key=lambda x: x[1], reverse=True)
-                subcat_names, subcat_amounts = zip(*subcat_items) if subcat_items else ([], [])
-                
-                # Create subcategory chart
-                subcat_fig = px.bar(
-                    x=list(subcat_names),
-                    y=list(subcat_amounts),
-                    title=f"{category.replace('_', ' ').title()} - Subcategories",
-                    labels={'x': 'Subcategory', 'y': f'Amount ({self.currency_symbol})'},
-                    color=list(subcat_amounts),
-                    color_continuous_scale='plasma'
-                )
-                
-                subcat_fig.update_layout(
-                    title_font_size=14,
-                    showlegend=False,
-                    height=300,
-                    template='plotly_white'
-                )
-                
-                subcat_fig.update_xaxes(
-                    tickangle=45,
-                    title=""
-                )
-                subcat_fig.update_yaxes(
-                    title=self.currency_symbol,
-                    tickformat=f'{self.currency_symbol},.0f'
-                )
-                
-                subcategory_charts.append(
-                    dbc.Col([
-                        dbc.Card([
-                            dbc.CardBody([
-                                dcc.Graph(figure=subcat_fig)
-                            ])
-                        ])
-                    ], width=6, className="mb-3")
-                )
-        
-        # Create layout
-        return html.Div([
-            # Overall category spending
-            dbc.Row([
+
+            cat_fig = go.Figure()
+
+            # Expense subcategories (positive bars, shown as spending)
+            for sk in sub_keys_expense:
+                _, sc = sk.split('|', 1)
+                values = [monthly_expense_subcat[m].get(sk, 0) for m in all_months]
+                if sum(values) == 0:
+                    continue
+                cat_fig.add_trace(go.Bar(
+                    x=all_months, y=values,
+                    name=self._subcat_name(cat, sc),
+                    hovertemplate=(
+                        f"<b>{self._subcat_name(cat, sc)}</b><br>"
+                        "Month: %{x}<br>"
+                        f"Spent: {self.currency_symbol}%{{y:,.2f}}<extra></extra>"
+                    ),
+                ))
+
+            # Income subcategories (negative direction to distinguish)
+            for sk in sub_keys_income:
+                _, sc = sk.split('|', 1)
+                values = [monthly_income_subcat[m].get(sk, 0) for m in all_months]
+                if sum(values) == 0:
+                    continue
+                cat_fig.add_trace(go.Bar(
+                    x=all_months, y=[-v for v in values],
+                    name=f"{self._subcat_name(cat, sc)} (income)",
+                    marker_pattern_shape="/",
+                    hovertemplate=(
+                        f"<b>{self._subcat_name(cat, sc)} (income)</b><br>"
+                        "Month: %{x}<br>"
+                        f"Received: {self.currency_symbol}%{{customdata:,.2f}}<extra></extra>"
+                    ),
+                    customdata=values,
+                ))
+
+            cat_fig.update_layout(
+                barmode='relative',
+                xaxis_title='',
+                yaxis_title=f'{self.currency_symbol}',
+                yaxis_tickformat=f'{self.currency_symbol},.0f',
+                template='plotly_white',
+                height=350,
+                margin=dict(l=50, r=20, t=30, b=40),
+                legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1),
+                showlegend=True,
+            )
+
+            subcat_cards.append(
                 dbc.Col([
                     dbc.Card([
-                        dbc.CardHeader("💰 Total Spending by Category"),
-                        dbc.CardBody([
-                            dcc.Graph(figure=category_fig)
-                        ])
-                    ])
-                ], width=12)
-            ], className="mb-4"),
-            
-            # Subcategory breakdowns
-            dbc.Row([
-                dbc.Col([
-                    html.H4("📊 Subcategory Breakdown", className="mb-3"),
-                    html.P("Detailed spending within each category", className="text-muted mb-4")
-                ], width=12)
-            ]),
-            
-            # Subcategory charts in a grid
-            dbc.Row(subcategory_charts) if subcategory_charts else dbc.Alert(
-                "📊 Subcategory data will appear here when you have transactions with multiple subcategories per category.",
-                color="info"
+                        dbc.CardHeader(html.Strong(self._cat_name(cat))),
+                        dbc.CardBody([dcc.Graph(figure=cat_fig, config={'displayModeBar': False})], className="p-2"),
+                    ], className="mb-3"),
+                ], md=6)
             )
-        ])
+
+        # ----- assemble layout -----
+        children = [
+            html.H5("Monthly Spending & Income by Category", className="mb-2"),
+            dbc.Card([
+                dbc.CardBody([dcc.Graph(figure=main_fig)])
+            ], className="mb-4"),
+        ]
+
+        if subcat_cards:
+            children.append(html.H5("Subcategory Breakdown", className="mb-2"))
+            # Arrange cards in rows of 2
+            for i in range(0, len(subcat_cards), 2):
+                row_cards = subcat_cards[i:i+2]
+                children.append(dbc.Row(row_cards, className="gx-3"))
+
+        return html.Div(children)
     
-    def create_review_other_tab(self, filtered_data):
-        """Create the enhanced review 'other' transactions tab with duplicate grouping."""
-        # Filter for 'other' category transactions
-        other_transactions = [t for t in filtered_data if t.get('category', '').lower() == 'other']
-        
+    def create_review_uncategorized_tab(self, filtered_data):
+        """Create the review uncategorized transactions tab.
+
+        Groups uncategorized transactions by normalized description.  Each group
+        shows a compact header row with category/subcategory selectors and an
+        expand button that reveals individual transactions with checkboxes for
+        per-transaction override.
+        """
+        other_transactions = [t for t in filtered_data
+                              if t.get('category', '').lower() in ('other', 'uncategorized')]
+
         if not other_transactions:
-            return dbc.Alert("🎉 Great! No transactions are categorized as 'Other'. Your categorization system is working well!", color="success")
-        
-        # Group transactions by description to handle duplicates efficiently
+            return dbc.Alert("No uncategorized transactions. Your rules are working well.", color="success")
+
+        # ----- group by normalised description -----
         from collections import defaultdict
-        desc_groups = defaultdict(list)
+        normalized_groups = defaultdict(list)
+        raw_desc_counts = defaultdict(lambda: defaultdict(int))
+
         for txn in other_transactions:
-            desc = txn['description'].strip()
-            desc_groups[desc].append(txn)
-        
-        # Get available categories and subcategories from config
-        categories = config.get_categories()
-        
-        # Create category options for dropdown
+            raw_desc = txn['description'].strip()
+            norm = self._normalize_for_grouping(raw_desc)
+            normalized_groups[norm].append(txn)
+            raw_desc_counts[norm][raw_desc] += 1
+
+        # pick most frequent raw description as the display label per group
+        group_display_labels = {}
+        for norm_desc, raw_counts in raw_desc_counts.items():
+            group_display_labels[norm_desc] = max(raw_counts.items(), key=lambda x: x[1])[0]
+
+        # ----- category taxonomy for dropdowns -----
+        from .rule_categorizer import RuleCategorizer
+        categories = RuleCategorizer.get_categories()
+
         category_options = []
-        subcategory_lookup = {}  # Maps category -> list of subcategories
-        
-        for category, category_data in categories.items():
-            if category.lower() == 'other':  # Skip 'other' category
+        subcategory_lookup = {}
+
+        for cat_key, cat_data in categories.items():
+            if cat_key.lower() == 'other':
                 continue
-                
-            category_label = category.replace('_', ' ').title()
-            category_options.append({'label': category_label, 'value': category})
-            
-            # Store subcategories for this category
-            if 'subcategories' in category_data:
-                subcategory_lookup[category] = []
-                for subcategory in category_data['subcategories'].keys():
-                    subcategory_label = subcategory.replace('_', ' ').title()
-                    subcategory_lookup[category].append({
-                        'label': subcategory_label, 
-                        'value': subcategory
-                    })
-                # Add "Create New" option for subcategories
-                subcategory_lookup[category].append({
-                    'label': '➕ Create New Subcategory...', 
-                    'value': 'CREATE_NEW_SUBCATEGORY'
-                })
-        
-        # Add "Create New Category" option
-        category_options.append({
-            'label': '➕ Create New Category...', 
-            'value': 'CREATE_NEW_CATEGORY'
-        })
-        
-        # Sort category options
-        category_options = sorted([opt for opt in category_options if not opt['value'].startswith('CREATE')], key=lambda x: x['label']) + \
-                          [opt for opt in category_options if opt['value'].startswith('CREATE')]
-        
-        # Check for existing similar categorizations in the dataset
+            category_options.append({'label': self._cat_name(cat_key), 'value': cat_key})
+            if 'subcategories' in cat_data:
+                subcategory_lookup[cat_key] = [
+                    {'label': self._subcat_name(cat_key, sk), 'value': sk}
+                    for sk in cat_data['subcategories']
+                ]
+        category_options.sort(key=lambda x: x['label'])
+
+        # ----- suggestion helper -----
+        # Build lookup dicts ONCE so suggestions are O(1) per group instead
+        # of O(N) per group (which caused O(G*N) total).
+        _categorized_by_desc = {}   # exact match: normalized desc -> (cat, subcat)
+        _categorized_by_substr = {} # for substring fallback
+        for txn in filtered_data:
+            cat = txn.get('category', '').lower()
+            if cat in ('other', 'uncategorized'):
+                continue
+            norm = txn['description'].lower().strip()
+            if norm not in _categorized_by_desc:
+                _categorized_by_desc[norm] = (txn.get('category'), txn.get('subcategory'))
+            if len(norm) > 5 and norm not in _categorized_by_substr:
+                _categorized_by_substr[norm] = (txn.get('category'), txn.get('subcategory'))
+
         def get_suggested_categorization(description):
-            """Check if similar description has been categorized before."""
             desc_lower = description.lower().strip()
-            
-            # First, check all transactions for identical descriptions
-            for txn in filtered_data:
-                if (txn.get('category', '').lower() != 'other' and 
-                    txn['description'].lower().strip() == desc_lower):
-                    return txn.get('category'), txn.get('subcategory')
-            
-            # Smart keyword-based categorization for common patterns
-            smart_suggestions = self._get_smart_category_suggestions(desc_lower)
-            if smart_suggestions:
-                return smart_suggestions
-            
-            # Check for partial matches (keywords)
-            for txn in filtered_data:
-                if (txn.get('category', '').lower() != 'other'):
-                    txn_desc = txn['description'].lower().strip()
-                    # Simple keyword matching
-                    if (len(desc_lower) > 5 and desc_lower in txn_desc) or \
-                       (len(txn_desc) > 5 and txn_desc in desc_lower):
-                        return txn.get('category'), txn.get('subcategory')
-            
+            # Pass 1 — exact match
+            if desc_lower in _categorized_by_desc:
+                return _categorized_by_desc[desc_lower]
+            # Pass 2 — keyword-rule match
+            smart = self._get_smart_category_suggestions(desc_lower)
+            if smart:
+                return smart
+            # Pass 3 — substring match (using prebuilt dict)
+            if len(desc_lower) > 5:
+                for known_desc, result in _categorized_by_substr.items():
+                    if desc_lower in known_desc or known_desc in desc_lower:
+                        return result
             return None, None
-        
-        # Create grouped transaction rows for review
-        transaction_rows = []
+
+        # ----- build group cards -----
+        group_cards = []
+        group_descriptions = {}
+        group_txnids = {}
+        group_category_data = {}
         group_id = 0
-        
-        # Sort groups by frequency (most common duplicates first)
-        sorted_groups = sorted(desc_groups.items(), key=lambda x: len(x[1]), reverse=True)
-        
-        for description, txn_group in sorted_groups[:15]:  # Show top 15 groups
+
+        # Sort by largest total magnitude of amounts (not by count)
+        sorted_groups = sorted(normalized_groups.items(),
+                               key=lambda x: sum(abs(t['amount']) for t in x[1]),
+                               reverse=True)
+
+        # Cap the number of rendered groups to avoid DOM overload.
+        MAX_GROUPS = 100
+        displayed_groups = sorted_groups[:MAX_GROUPS]
+        hidden_count = max(0, len(sorted_groups) - MAX_GROUPS)
+
+        for normalized_desc, txn_group in displayed_groups:
             group_id += 1
+            group_descriptions[group_id] = normalized_desc
+            group_txnids[str(group_id)] = [t.get('txn_id') for t in txn_group if t.get('txn_id')]
+
             count = len(txn_group)
-            sample_txn = txn_group[0]  # Use first transaction as representative
-            
-            # Calculate total amount for this group
             total_amount = sum(t['amount'] for t in txn_group)
-            amount_display = f"{self.currency_symbol}{total_amount:.2f}"
+            display_description = group_display_labels[normalized_desc]
+            suggested_cat, suggested_subcat = get_suggested_categorization(display_description)
+            group_category_data[str(group_id)] = suggested_cat
+
+            total_magnitude = sum(abs(t['amount']) for t in txn_group)
+            amount_str = f"{self.currency_symbol}{abs(total_amount):,.2f}"
+            amount_prefix = "-" if total_amount < 0 else "+"
             amount_color = "text-danger" if total_amount < 0 else "text-success"
-            
-            # Get suggested categorization
-            suggested_cat, suggested_subcat = get_suggested_categorization(description)
-            
-            # Create display for transaction count and dates
-            dates = [t['date'] for t in txn_group]
-            if len(dates) > 1:
-                date_range = f"{min(dates)} to {max(dates)}"
-                count_display = f"{count} transactions"
-            else:
-                date_range = dates[0]
-                count_display = "1 transaction"
-            
-            # Description display (truncated)
-            desc_display = description[:40] + "..." if len(description) > 40 else description
-            
-            # Current categorization
-            current_cat = sample_txn.get('category', 'other').title()
-            current_subcat = sample_txn.get('subcategory', 'unknown').title()
-            
-            # Suggestion display
+            desc_display = display_description[:50] + "..." if len(display_description) > 50 else display_description
+
+            # Collect unique references and accounts for context
+            refs = set()
+            accts = set()
+            pmethods = set()
+            for t in txn_group:
+                if t.get('reference'):
+                    refs.add(t['reference'].strip())
+                if t.get('account'):
+                    accts.add(t['account'])
+                if t.get('payment_method'):
+                    pmethods.add(t['payment_method'])
+            ref_str = " / ".join(sorted(refs)[:3]) if refs else None
+            acct_str = ", ".join(sorted(accts))
+            pmethod_str = ", ".join(sorted(pmethods))
+
+            # suggestion badge
             if suggested_cat:
-                suggestion_display = f"💡 {suggested_cat.replace('_', ' ').title()} → {suggested_subcat.replace('_', ' ').title() if suggested_subcat else 'Unknown'}"
-                suggestion_color = "text-success"
+                sug_label = f"{self._cat_name(suggested_cat)} > {self._subcat_name(suggested_cat, suggested_subcat)}"
+                sug_badge = dbc.Badge(sug_label, color="success", className="ms-2", pill=True)
             else:
-                suggestion_display = "💭 No similar transactions found"
-                suggestion_color = "text-muted"
-            
-            # Create row with grouping
-            row = html.Tr([
-                # Description and count
-                html.Td([
-                    html.Div([
-                        html.Strong(desc_display, title=description),
-                        html.Br(),
-                        html.Small(count_display, className="text-muted"),
-                        html.Br(),
-                        html.Small(date_range, className="text-muted")
+                sug_badge = dbc.Badge("No suggestion", color="secondary", className="ms-2", pill=True)
+
+            # ----- individual transaction checklist options -----
+            checklist_options = []
+            for txn in sorted(txn_group, key=lambda t: t.get('date', '')):
+                tid = txn.get('txn_id', '')
+                d = txn.get('date', '')
+                date_str = d.strftime('%Y-%m-%d') if hasattr(d, 'strftime') else str(d)[:10]
+                amt = txn.get('amount', 0)
+                amt_sign = "+" if amt > 0 else "-"
+                ref = txn.get('reference', '') or ''
+                desc = txn.get('description', '')
+                acct = txn.get('account', '')
+                # Format: date | account | ref | description | amount
+                parts = [date_str]
+                if acct:
+                    parts.append(f"[{acct[:10]}]")
+                if ref:
+                    parts.append(f"ref:{ref[:20]}")
+                parts.append(desc[:40])
+                parts.append(f"{amt_sign}{self.currency_symbol}{abs(amt):,.2f}")
+                label = "   ".join(parts)
+                if tid:
+                    checklist_options.append({'label': label, 'value': tid})
+
+            detail_section = dbc.Collapse(
+                dbc.Card([
+                    dbc.CardBody([
+                        dcc.Checklist(
+                            id={'type': 'group-select-all', 'index': group_id},
+                            options=[{'label': 'Select all', 'value': 'all'}],
+                            value=[],
+                            style={'fontWeight': 'bold', 'marginBottom': '6px'},
+                        ),
+                        dcc.Checklist(
+                            id={'type': 'group-checklist', 'index': group_id},
+                            options=checklist_options,
+                            value=[],
+                            style={'fontFamily': 'monospace', 'fontSize': '0.85em'},
+                            labelStyle={'display': 'block', 'padding': '2px 0'},
+                        ),
                     ])
-                ], style={'width': '30%'}),
-                
-                # Total amount
-                html.Td([
-                    html.Strong(amount_display, className=amount_color),
-                    html.Br(),
-                    html.Small(f"({count} × avg {total_amount/count:.2f})" if count > 1 else "", className="text-muted")
-                ], style={'width': '12%'}),
-                
-                # Current categorization
-                html.Td([
-                    html.Div(f"{current_cat} → {current_subcat}", className="text-muted"),
-                    html.Div(suggestion_display, className=suggestion_color, style={'font-size': '0.85em'})
-                ], style={'width': '18%'}),
-                
-                # Category selection
-                html.Td([
-                    dcc.Dropdown(
-                        id={'type': 'group-category-dropdown', 'index': group_id},
-                        options=category_options,
-                        value=suggested_cat,  # Pre-fill if suggestion available
-                        placeholder="Select category...",
-                        style={'minWidth': '140px', 'fontSize': '0.9em'}
-                    )
-                ], style={'width': '15%'}),
-                
-                # Subcategory selection
-                html.Td([
-                    dcc.Dropdown(
-                        id={'type': 'group-subcategory-dropdown', 'index': group_id},
-                        options=subcategory_lookup.get(suggested_cat, []) if suggested_cat else [],
-                        value=suggested_subcat if suggested_cat and suggested_subcat else None,
-                        placeholder="Select subcategory...",
-                        disabled=not suggested_cat,
-                        style={'minWidth': '140px', 'fontSize': '0.9em'}
-                    )
-                ], style={'width': '15%'}),
-                
-                # Apply button
-                html.Td([
-                    dbc.Button(
-                        f"Apply to {count}", 
-                        id={'type': 'group-apply-btn', 'index': group_id}, 
-                        size="sm", 
-                        color="primary" if count > 1 else "success",
-                        disabled=False,  # Always enable - let user decide
-                        title=f"Apply categorization to all {count} transactions with this description"
-                    )
-                ], style={'width': '10%'}),
-                
-                # Hidden data for JavaScript access
-                html.Td([
-                    html.Div(
-                        json.dumps({
-                            'description': description,
-                            'transaction_ids': [t.get('id', i) for i, t in enumerate(txn_group)],
-                            'count': count
-                        }),
-                        id=f'group-data-{group_id}',
-                        style={'display': 'none'}
-                    )
-                ], style={'display': 'none'})
-            ])
-            
-            transaction_rows.append(row)
-        
-        # Enhanced table with grouping
-        review_table = dbc.Table([
-            html.Thead([
-                html.Tr([
-                    html.Th("Description & Count", style={'width': '30%'}),
-                    html.Th("Total Amount", style={'width': '12%'}),
-                    html.Th("Current & Suggestions", style={'width': '18%'}),
-                    html.Th("New Category", style={'width': '15%'}),
-                    html.Th("New Subcategory", style={'width': '15%'}),
-                    html.Th("Apply", style={'width': '10%'}),
-                ])
-            ], style={'background-color': '#f8f9fa'}),
-            html.Tbody(transaction_rows)
-        ], striped=True, bordered=True, hover=True, responsive=True, size="sm")
-        
-        # Store subcategory lookup in a hidden div for JavaScript access
+                ], className="border-0"),
+                id={'type': 'group-detail-collapse', 'index': group_id},
+                is_open=False,
+            )
+
+            card = dbc.Card([
+                dbc.CardBody([
+                    dbc.Row([
+                        # Description + ref + count + expand
+                        dbc.Col([
+                            html.Div([
+                                dbc.Button(
+                                    "Show",
+                                    id={'type': 'group-expand-btn', 'index': group_id},
+                                    size="sm", color="link", className="p-0 me-2",
+                                ),
+                                html.Strong(desc_display, title=display_description),
+                                html.Span(f"  ({count})", className="text-muted"),
+                                sug_badge,
+                            ], className="d-flex align-items-center flex-wrap"),
+                            # Second line: reference, account, payment method
+                            html.Div([
+                                html.Small(
+                                    " | ".join(filter(None, [
+                                        f"Ref: {ref_str}" if ref_str else None,
+                                        acct_str,
+                                        f"({pmethod_str})" if pmethod_str else None,
+                                    ])),
+                                    className="text-muted",
+                                ),
+                            ], className="mt-1") if (ref_str or acct_str) else None,
+                        ], md=4),
+                        # Amount + income/expense indicator
+                        dbc.Col([
+                            html.Div([
+                                html.Span(f"{amount_prefix}{amount_str}", className=amount_color + " fw-bold"),
+                                html.Br(),
+                                html.Small(
+                                    "Income" if total_amount > 0 else "Expense",
+                                    className="text-muted",
+                                ),
+                            ]),
+                        ], md=1, className="text-end"),
+                        # Category dropdown + add button
+                        dbc.Col([
+                            html.Div([
+                                dcc.Dropdown(
+                                    id={'type': 'group-category-dropdown', 'index': group_id},
+                                    options=category_options,
+                                    value=suggested_cat,
+                                    placeholder="Category...",
+                                    style={'flex': '1', 'fontSize': '0.85em'},
+                                ),
+                                dbc.Button(
+                                    "+",
+                                    id={'type': 'group-add-cat-btn', 'index': group_id},
+                                    size="sm", color="secondary", outline=True,
+                                    style={'marginLeft': '4px', 'padding': '2px 7px', 'flexShrink': '0'},
+                                    title="Create new category",
+                                ),
+                            ], style={'display': 'flex', 'alignItems': 'center'}),
+                        ], md=3),
+                        # Subcategory dropdown + add button
+                        dbc.Col([
+                            html.Div([
+                                dcc.Dropdown(
+                                    id={'type': 'group-subcategory-dropdown', 'index': group_id},
+                                    options=subcategory_lookup.get(suggested_cat, []) if suggested_cat else [],
+                                    value=suggested_subcat if suggested_cat else None,
+                                    placeholder="Subcategory...",
+                                    disabled=not suggested_cat,
+                                    style={'flex': '1', 'fontSize': '0.85em'},
+                                ),
+                                dbc.Button(
+                                    "+",
+                                    id={'type': 'group-add-subcat-btn', 'index': group_id},
+                                    size="sm", color="secondary", outline=True,
+                                    disabled=not suggested_cat,
+                                    style={'marginLeft': '4px', 'padding': '2px 7px', 'flexShrink': '0'},
+                                    title="Create new subcategory",
+                                ),
+                            ], style={'display': 'flex', 'alignItems': 'center'}),
+                        ], md=2),
+                        # Apply button
+                        dbc.Col([
+                            dbc.Button(
+                                f"Apply ({count})",
+                                id={'type': 'group-apply-btn', 'index': group_id},
+                                size="sm", color="primary",
+                                title=f"Apply to all {count} transactions (or selected if expanded)",
+                            ),
+                        ], md=2, className="text-end"),
+                    ], align="center", className="gx-2"),
+                    detail_section,
+                ], className="py-2"),
+            ], className="mb-2")
+
+            group_cards.append(card)
+
+        # ----- hidden data stores -----
         subcategory_data = html.Div(
             json.dumps(subcategory_lookup),
             id='subcategory-lookup-data',
-            style={'display': 'none'}
+            style={'display': 'none'},
         )
-        
-        # Summary statistics
-        total_other_count = len(other_transactions)
-        grouped_count = sum(len(group) for group in desc_groups.values())
-        duplicate_descriptions = sum(1 for group in desc_groups.values() if len(group) > 1)
-        
+
+        total_count = len(other_transactions)
+        group_count = len(normalized_groups)
+
         return html.Div([
             dbc.Alert([
-                html.H4("🔍 Smart Review - Grouped 'Other' Transactions", className="alert-heading"),
+                html.H5("Review Uncategorized Transactions", className="alert-heading mb-1"),
                 html.P([
-                    f"Found {total_other_count} transactions categorized as 'Other', grouped into {len(desc_groups)} unique descriptions. ",
-                    f"{duplicate_descriptions} descriptions appear multiple times - fix once, apply to all!"
-                ]),
-                html.Hr(),
-                html.P([
-                    "💡 ", html.Strong("Smart Features:"), 
-                    " • Transactions grouped by identical description", html.Br(),
-                    " • 🔍 Suggestions based on similar transactions you've already categorized", html.Br(),
-                    " • 🚀 Apply categorization to multiple transactions at once", html.Br(),
-                    " • 📊 Most frequent duplicates shown first for maximum impact"
-                ], className="mb-0")
+                    f"{total_count} transactions in {group_count} groups (ordered by largest total amount). ",
+                    "Expand a group to select individual transactions, or apply to all at once."
+                ], className="mb-0"),
             ], color="info"),
-            
-            subcategory_data,  # Hidden data for callbacks
-            
-            html.Div([
-                review_table
-            ], style={'overflow-x': 'auto'}),
-            
+
+            subcategory_data,
+            dcc.Store(id='group-description-store', data=group_descriptions),
+            dcc.Store(id='group-txnids-store', data=group_txnids),
+            dcc.Store(id='group-category-store', data=group_category_data),
+            dcc.Store(id='selected-txns-store', data={}),
+
+            html.Div(group_cards),
+
+            # Show a message if groups were truncated
+            dbc.Alert(
+                f"{hidden_count} additional groups not shown. Categorize the visible groups first, "
+                "then refresh to see the remaining ones.",
+                color="warning", className="mt-3",
+            ) if hidden_count > 0 else html.Div(),
+
             html.Div(id='review-feedback-messages', className='mt-3'),
-            
-            # Enhanced bulk actions
-            html.Hr(),
-            dbc.Row([
-                dbc.Col([
-                    dbc.Button(
-                        "📝 Apply All Selected Changes", 
-                        id='apply-all-grouped-btn', 
-                        color="primary", 
-                        disabled=True,
-                        className="me-2"
-                    ),
-                    dbc.Button(
-                        "🎯 Auto-Apply All Suggestions", 
-                        id='auto-apply-suggestions-btn', 
-                        color="success", 
-                        outline=True,
-                        className="me-2"
-                    ),
-                    dbc.Button(
-                        "🔄 Retrain ML Model", 
-                        id='retrain-model-btn', 
-                        color="warning", 
-                        outline=True
-                    ),
-                ]),
-                dbc.Col([
-                    html.Div(id='bulk-action-feedback')
-                ], width='auto')
-            ], justify='between', align='center'),
-            
-            # Show remaining ungrouped transactions
-            html.Div([
-                html.Hr(),
-                html.H5(f"📋 Showing top {min(15, len(desc_groups))} description groups"),
-                html.P([
-                    f"Total impact: Fixing these groups will categorize {min(grouped_count, sum(len(group) for _, group in sorted_groups[:15]))} transactions. ",
-                    f"Remaining: {max(0, len(desc_groups) - 15)} more description groups available."
-                ], className="text-muted")
-            ])
-        ])
-    
-    def create_all_transactions_tab(self, filtered_data):
-        """Create the all transactions tab."""
-        transactions_table = self.create_transactions_table(filtered_data)
-        
-        return html.Div([
-            dbc.Card([
-                dbc.CardHeader(f"All Transactions ({len(filtered_data)} total)"),
-                dbc.CardBody([
-                    transactions_table
-                ])
-            ])
         ])
     
     def apply_recategorizations(self, table_data):
@@ -2576,18 +3707,15 @@ class FinancialDashboard:
             if not feedback_manager.apply_corrections_to_dataset(corrections):
                 return dbc.Alert("Error applying corrections to dataset.", color="danger")
             
-            # Retrain ML model
-            training_results = feedback_manager.retrain_ml_model()
+            # Note: Rule-based categorizer doesn't need retraining
+            # User corrections are automatically loaded on next categorization
+            training_results = feedback_manager.retrain_ml_model()  # No-op, returns success
             
-            if 'error' in training_results:
-                return dbc.Alert(f"Error retraining model: {training_results['error']}", color="danger")
-            
-            # Success message with training stats
-            accuracy = training_results.get('test_accuracy', 0)
+            # Success message
             return dbc.Alert([
                 html.H5("✅ Changes Applied Successfully!"),
-                html.P(f"Updated {len(corrections)} transactions and retrained the ML model."),
-                html.P(f"New model accuracy: {accuracy:.1%}"),
+                html.P(f"Updated {len(corrections)} transactions."),
+                html.P("Corrections will be applied automatically on future categorizations."),
                 html.Hr(),
                 html.P([
                     "🔄 ",
@@ -2631,6 +3759,45 @@ class FinancialDashboard:
     # Recurring & Vendors tab
     # -------------------------------------------------------------------------
 
+    def _get_display_amount(self, amounts_with_dates):
+        """
+        Get the amount to display for recurring payments.
+        
+        Returns the last amount if the last 2+ payments are equal (within 1p),
+        otherwise returns the median amount.
+        
+        Args:
+            amounts_with_dates: List of tuples (amount, date)
+        
+        Returns:
+            float: The amount to display
+        """
+        import statistics
+        
+        if not amounts_with_dates:
+            return 0.0
+        
+        # Sort by date
+        sorted_amounts = sorted(amounts_with_dates, key=lambda x: x[1])
+        amounts = [amt for amt, _ in sorted_amounts]
+        
+        # Check if last 2+ amounts are the same (within 1p)
+        if len(amounts) >= 2:
+            last_amt = amounts[-1]
+            # Check backwards until we find a different amount
+            same_count = 1
+            for i in range(len(amounts) - 2, -1, -1):
+                if abs(amounts[i] - last_amt) <= 0.01:  # Within 1p
+                    same_count += 1
+                else:
+                    break
+            
+            if same_count >= 2:
+                return round(last_amt, 2)
+        
+        # Fall back to median
+        return round(statistics.median(amounts), 2)
+    
     def _detect_recurring_payments(self, filtered_data: List[Dict]) -> Dict[str, Any]:
         """
         Detect genuinely recurring payments (bills, subscriptions, salary).
@@ -2820,6 +3987,9 @@ class FinancialDashboard:
                         for i in range(1, len(dates))
                         if (dates[i] - dates[i - 1]).days > 0
                     ]
+                    
+                    # Collect amounts with dates for display amount calculation
+                    amounts_with_dates = [(t['amount'], _to_date(t['date'])) for t in cluster]
 
                     if not intervals:
                         continue
@@ -2865,12 +4035,14 @@ class FinancialDashboard:
                         continue
 
                     median_amount = statistics.median(amounts)
+                    display_amount = self._get_display_amount(amounts_with_dates)
                     mc = _monthly_cost(median_amount, frequency)
 
                     entry = {
                         'vendor': desc,
                         'payment_method': payment_method,
                         'median_amount': round(median_amount, 2),
+                        'display_amount': display_amount,  # Last amount if stable, else median
                         'count': len(cluster),
                         'median_interval_days': round(median_interval, 1),
                         'frequency': frequency,
@@ -2933,40 +4105,57 @@ class FinancialDashboard:
         return summary
 
     def _create_recurring_payments_section(self, recurring_data: Dict[str, Any]) -> html.Div:
-        """Render the recurring payments detection section."""
+        """Render the recurring payments detection section.
+
+        Splits entries into four groups: Active Expenses, Inactive Expenses,
+        Active Income, Inactive Income.  "Inactive" means the last payment
+        is 2+ expected intervals behind the dataset end date.
+        """
         sections = []
 
-        # Summary cards
-        total_monthly_expenses = sum(e['monthly_cost'] for e in recurring_data['expenses'])
-        total_monthly_income = sum(e['monthly_cost'] for e in recurring_data['income'])
-        total_annual_expenses = sum(e['annual_cost'] for e in recurring_data['expenses'])
-        total_annual_income = sum(e['annual_cost'] for e in recurring_data['income'])
+        # ── Determine dataset end and classify active / inactive ─────────
+        all_entries = recurring_data['expenses'] + recurring_data['income']
+        dataset_end = max(e['last_date'] for e in all_entries) if all_entries else datetime.now()
+
+        def _is_inactive(entry):
+            return (dataset_end - entry['last_date']).days >= 2 * entry['median_interval_days']
+
+        active_expenses   = [e for e in recurring_data['expenses'] if not _is_inactive(e)]
+        inactive_expenses = [e for e in recurring_data['expenses'] if _is_inactive(e)]
+        active_income     = [e for e in recurring_data['income'] if not _is_inactive(e)]
+        inactive_income   = [e for e in recurring_data['income'] if _is_inactive(e)]
+
+        # ── Summary cards (active only for headline figures) ─────────────
+        active_monthly_exp = sum(e['monthly_cost'] for e in active_expenses)
+        active_monthly_inc = sum(e['monthly_cost'] for e in active_income)
+        active_annual_exp  = sum(e['annual_cost'] for e in active_expenses)
+        active_annual_inc  = sum(e['annual_cost'] for e in active_income)
 
         summary_cards = dbc.Row([
             dbc.Col(dbc.Card(dbc.CardBody([
-                html.H6("Monthly Recurring Expenses", className="text-muted mb-1"),
-                html.H4(f"{self.currency_symbol}{total_monthly_expenses:,.2f}", className="text-danger fw-bold"),
-                html.Small(f"{self.currency_symbol}{total_annual_expenses:,.2f} / year", className="text-muted"),
+                html.H6("Active Monthly Expenses", className="text-muted mb-1"),
+                html.H4(f"{self.currency_symbol}{active_monthly_exp:,.2f}", className="text-danger fw-bold"),
+                html.Small(f"{self.currency_symbol}{active_annual_exp:,.2f} / year", className="text-muted"),
             ]), className="shadow-sm"), width=3),
             dbc.Col(dbc.Card(dbc.CardBody([
-                html.H6("Monthly Recurring Income", className="text-muted mb-1"),
-                html.H4(f"{self.currency_symbol}{total_monthly_income:,.2f}", className="text-success fw-bold"),
-                html.Small(f"{self.currency_symbol}{total_annual_income:,.2f} / year", className="text-muted"),
+                html.H6("Active Monthly Income", className="text-muted mb-1"),
+                html.H4(f"{self.currency_symbol}{active_monthly_inc:,.2f}", className="text-success fw-bold"),
+                html.Small(f"{self.currency_symbol}{active_annual_inc:,.2f} / year", className="text-muted"),
             ]), className="shadow-sm"), width=3),
             dbc.Col(dbc.Card(dbc.CardBody([
-                html.H6("Recurring Expense Items", className="text-muted mb-1"),
-                html.H4(f"{len(recurring_data['expenses'])}", className="fw-bold"),
-                html.Small("bills, subscriptions & scheduled payments", className="text-muted"),
+                html.H6("Active Items", className="text-muted mb-1"),
+                html.H4(f"{len(active_expenses) + len(active_income)}", className="fw-bold"),
+                html.Small(f"{len(active_expenses)} expenses, {len(active_income)} income", className="text-muted"),
             ]), className="shadow-sm"), width=3),
             dbc.Col(dbc.Card(dbc.CardBody([
-                html.H6("Recurring Income Items", className="text-muted mb-1"),
-                html.H4(f"{len(recurring_data['income'])}", className="fw-bold"),
-                html.Small("salary, rent & regular credits", className="text-muted"),
+                html.H6("Inactive Items", className="text-muted mb-1"),
+                html.H4(f"{len(inactive_expenses) + len(inactive_income)}", className="fw-bold text-muted"),
+                html.Small(f"{len(inactive_expenses)} expenses, {len(inactive_income)} income", className="text-muted"),
             ]), className="shadow-sm"), width=3),
         ], className="mb-4")
         sections.append(summary_cards)
 
-        # Frequency badge colours
+        # ── Frequency badge colours ──────────────────────────────────────
         freq_colors = {
             'Weekly':     'warning',
             'Bi-weekly':  'info',
@@ -2975,20 +4164,9 @@ class FinancialDashboard:
             'Annual':     'dark',
         }
 
-        # Build tables for expenses and income
-        all_entries = recurring_data['expenses'] + recurring_data['income']
-        dataset_end = max(e['last_date'] for e in all_entries) if all_entries else datetime.now()
-
-        for label, entries, color_class in [
-            ("Recurring Expenses", recurring_data['expenses'], "text-danger"),
-            ("Recurring Income", recurring_data['income'], "text-success"),
-        ]:
-            if not entries:
-                continue
-
-            sections.append(html.H5(label, className="mt-4 mb-3 fw-bold"))
-
-            header = html.Thead(html.Tr([
+        # ── Helper: build a recurring-payments table ─────────────────────
+        def _build_table(entries, color_class, show_last_paid=True):
+            header_cols = [
                 html.Th("Vendor"),
                 html.Th("Method", className="text-center"),
                 html.Th("Amount", className="text-end"),
@@ -2997,63 +4175,70 @@ class FinancialDashboard:
                 html.Th("Monthly Cost", className="text-end"),
                 html.Th("Annual Cost", className="text-end"),
                 html.Th("Last Paid"),
-            ]))
+            ]
+            header = html.Thead(html.Tr(header_cols))
 
             rows = []
             for e in entries:
                 freq_badge = dbc.Badge(
                     e['frequency'],
                     color=freq_colors.get(e['frequency'], 'secondary'),
-                    className="px-2 py-1"
+                    className="px-2 py-1",
                 )
-
                 method = e.get('payment_method', '')
-                method_label = self.get_payment_method_display(method) if method else '—'
+                method_label = self.get_payment_method_display(method) if method else '\u2014'
                 method_badge = dbc.Badge(
-                    method_label,
-                    color='light',
-                    text_color='dark',
-                    className="px-2 py-1"
+                    method_label, color='light', text_color='dark',
+                    className="px-2 py-1",
                 )
-
                 rows.append(html.Tr([
                     html.Td(e['vendor']),
                     html.Td(method_badge, className="text-center"),
                     html.Td(
-                        f"{self.currency_symbol}{abs(e['median_amount']):,.2f}",
-                        className=f"{color_class} fw-bold text-end"
+                        f"{self.currency_symbol}{abs(e.get('display_amount', e['median_amount'])):,.2f}",
+                        className=f"{color_class} fw-bold text-end",
                     ),
                     html.Td(freq_badge),
                     html.Td(str(e['count']), className="text-center"),
-                    html.Td(
-                        f"{self.currency_symbol}{e['monthly_cost']:,.2f}",
-                        className="text-end"
-                    ),
-                    html.Td(
-                        f"{self.currency_symbol}{e['annual_cost']:,.2f}",
-                        className="text-end fw-bold"
-                    ),
-                    html.Td([
-                        e['last_date'].strftime('%b %d, %Y'),
-                    ] + ([
-                        dbc.Badge("Inactive", color="danger", className="px-2 py-1 ms-2"),
-                    ] if (dataset_end - e['last_date']).days >= 2 * e['median_interval_days'] else []),
-                        className="text-nowrap"
-                    ),
+                    html.Td(f"{self.currency_symbol}{e['monthly_cost']:,.2f}", className="text-end"),
+                    html.Td(f"{self.currency_symbol}{e['annual_cost']:,.2f}", className="text-end fw-bold"),
+                    html.Td(e['last_date'].strftime('%b %d, %Y'), className="text-nowrap"),
                 ]))
 
-            table = dbc.Table(
+            return dbc.Table(
                 [header, html.Tbody(rows)],
                 striped=True, bordered=True, hover=True, size="sm",
-                className="mb-4"
+                className="mb-4",
             )
-            sections.append(table)
 
-        if not recurring_data['expenses'] and not recurring_data['income']:
+        # ── Render the four sections ─────────────────────────────────────
+        section_defs = [
+            ("Active Expenses",   active_expenses,   "text-danger",  "success"),
+            ("Inactive Expenses", inactive_expenses,  "text-danger",  "secondary"),
+            ("Active Income",     active_income,      "text-success", "success"),
+            ("Inactive Income",   inactive_income,    "text-success", "secondary"),
+        ]
+
+        for title, entries, color_class, badge_color in section_defs:
+            if not entries:
+                continue
+
+            heading = html.H5([
+                title,
+                dbc.Badge(
+                    f"{len(entries)} items",
+                    color=badge_color,
+                    className="ms-2",
+                ),
+            ], className="mt-4 mb-3 fw-bold")
+            sections.append(heading)
+            sections.append(_build_table(entries, color_class))
+
+        if not all_entries:
             sections.append(html.P(
                 "No recurring payments detected. Qualifying payments need consistent intervals "
                 "and amounts (DD/SO: 2+ occurrences; other methods: 3+ occurrences).",
-                className="text-muted"
+                className="text-muted",
             ))
 
         return html.Div(sections)

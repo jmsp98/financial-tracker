@@ -1,0 +1,23 @@
+pharmacy:
+  - BOOTS
+  - SUPERDRUG
+  - LLOYDS PHARMACY
+
+dentist:
+  - DENTIST
+  - MYDENTIST
+  - BUPA DENTAL
+
+hairdresser:
+  - HAIRDRESSER
+  - TONI AND GUY
+  - TONI&GUY
+  - RUSH HAIR
+  - BARBER
+
+optician:
+  - SPECSAVERS
+  - VISION EXPRESS
+
+other_health:
+  - BUPA

@@ -4,8 +4,10 @@ Parser factory for automatically detecting and creating appropriate bank parsers
 
 import re
 from typing import Optional, Type, Dict, Any
+import pdfplumber
 from .base_parser import BaseBankParser
 from .advanced_hsbc_parser import AdvancedHSBCParser
+from .amex_parser import AmexParser
 
 
 class ParserFactory:
@@ -14,18 +16,28 @@ class ParserFactory:
     # Registry of available parsers
     _parsers: Dict[str, Type[BaseBankParser]] = {
         'hsbc': AdvancedHSBCParser,  # Uses pdfplumber word extraction
+        'amex': AmexParser,          # Text-based AMEX parser
     }
     
     # Detection patterns for each bank
     _detection_patterns = {
         'hsbc': [
-            r'HSBC UK',
+            r'HSBC',                          # Catches HSBC, HSBC UK, HSBC Bank plc, etc.
             r'Payment type and details',
-            r'£Paid out',
-            r'£Paid in',
-            r'£Balance',
+            r'£?\s*Paid\s+[Oo]ut',           # Handles "£Paid out", "Paid Out", "£ Paid out", etc.
+            r'£?\s*Paid\s+[Ii]n',            # Handles "£Paid in", "Paid In", "£ Paid in", etc.
+            r'£?\s*Balance',                  # Handles "£Balance", "Balance", "£ Balance", etc.
             r'Statement period',
-        ]
+        ],
+        'amex': [
+            r'American\s+Express',
+            r'Membership\s+Number',
+            r'Statement\s+of\s+Account',
+            r'New\s+Debits',
+            r'New\s+Credits',
+            r'Closing\s+Balance',
+            r'xxxx-xxxxxx-\d{5}',            # Masked membership number pattern
+        ],
     }
     
     @classmethod
@@ -53,9 +65,35 @@ class ParserFactory:
                 return bank
         
         return None
+
+    @classmethod
+    def detect_bank_from_pdf(cls, pdf_path: str) -> Optional[str]:
+        """
+        Detect which bank this statement is from by reading the first page.
+        
+        This avoids opening the PDF twice - once for detection and once for parsing.
+        Opens the PDF, extracts text from page 1 only, then closes it.
+        
+        Args:
+            pdf_path: Path to the PDF file
+            
+        Returns:
+            Bank identifier string or None if not detected
+        """
+        try:
+            with pdfplumber.open(pdf_path) as pdf:
+                if not pdf.pages:
+                    return None
+                # Extract text from first page only
+                first_page_text = pdf.pages[0].extract_text() or ''
+                return cls.detect_bank(first_page_text)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"Error detecting bank from {pdf_path}: {e}")
+            return None
     
     @classmethod
-    def create_parser(cls, text: str, bank: Optional[str] = None) -> BaseBankParser:
+    def create_parser(cls, text: str = None, bank: Optional[str] = None, pdf_path: Optional[str] = None) -> BaseBankParser:
         """
         Create appropriate parser for the given bank statement.
         
@@ -70,7 +108,10 @@ class ParserFactory:
             ValueError: If bank cannot be detected or is not supported
         """
         if bank is None:
-            bank = cls.detect_bank(text)
+            if pdf_path:
+                bank = cls.detect_bank_from_pdf(pdf_path)
+            elif text:
+                bank = cls.detect_bank(text)
         
         if bank is None:
             raise ValueError(

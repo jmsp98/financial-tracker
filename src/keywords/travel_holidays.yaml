@@ -1,0 +1,40 @@
+hotels:
+  - BOOKING.COM
+  - HOTELS.COM
+  - EXPEDIA
+  - PREMIER INN
+  - TRAVELODGE
+  - HOLIDAY INN
+  - HILTON
+  - MARRIOTT
+  - IBIS
+  - NOVOTEL
+  - TRIVAGO
+  - HOSTELWORLD
+
+flights:
+  - RYANAIR
+  - EASYJET
+  - BRITISH AIRWAYS
+  - JET2
+  - TUI
+  - WIZZ AIR
+  - WIZZAIR
+  - VUELING
+  - AER LINGUS
+  - KLM
+  - LUFTHANSA
+  - EMIRATES
+  - SKYSCANNER
+  - LASTMINUTE
+  - VIRGIN ATLANTIC
+  - DELTA AIR LINES
+
+airbnb:
+  - AIRBNB
+  - VRBO
+
+travel_insurance:
+  - TRAVEL INSURANCE
+
+other_travel: []

@@ -10,10 +10,11 @@ consistent across all HSBC statement pages.
 
 import pdfplumber
 import re
+import hashlib
 import logging
 from collections import defaultdict
 from datetime import datetime
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict
 
 from .base_parser import BaseBankParser, Transaction
 
@@ -145,6 +146,86 @@ class AdvancedHSBCParser(BaseBankParser):
                 return category
         return 'Unknown'
     
+    # -------------------------------------------------------------------------
+    # Account identification from PDF first page
+    # -------------------------------------------------------------------------
+    
+    def _extract_account_info(self, pdf_path: str) -> Dict[str, Optional[str]]:
+        """
+        Extract account number and friendly name from the first page of an HSBC PDF.
+        
+        Returns:
+            Dict with keys:
+                'account_number': 8-digit account number (str) or None
+                'sort_code': sort code like '40-01-09' (str) or None
+                'product_name': e.g. 'Bank Account', 'Flexible Saver' (str) or None
+                'account_id': opaque hash of sort_code + account_number (str) or None
+                'account': human-readable display name (str) or None
+        """
+        info = {
+            'account_number': None,
+            'sort_code': None,
+            'product_name': None,
+            'account_id': None,
+            'account': None,
+        }
+        
+        try:
+            with pdfplumber.open(pdf_path) as pdf:
+                if not pdf.pages:
+                    return info
+                
+                page = pdf.pages[0]
+                text = page.extract_text() or ''
+                
+                # Extract "Your {ProductName} details" pattern
+                product_match = re.search(r'Your\s+(.+?)\s+details', text)
+                if product_match:
+                    info['product_name'] = product_match.group(1).strip()
+                
+                # Extract account number (8 digits) from the structured details line
+                # Format: "Name Name ... XX-XX-XX 12345678 SheetNum"
+                # The line follows "Account Name Sortcode Account Number Sheet Number"
+                details_match = re.search(
+                    r'(\d{2}-\d{2}-\d{2})\s+(\d{8})\s+\d+',
+                    text
+                )
+                if details_match:
+                    info['sort_code'] = details_match.group(1)
+                    info['account_number'] = details_match.group(2)
+                else:
+                    # Fallback: extract sort code and account number separately
+                    sort_match = re.search(r'(\d{2}-\d{2}-\d{2})', text)
+                    if sort_match:
+                        info['sort_code'] = sort_match.group(1)
+                    # Last resort: parse from IBAN (last 8 digits of GB IBAN)
+                    iban_match = re.search(r'(GB\d{2}HBUK\d{14})', text)
+                    if iban_match:
+                        info['account_number'] = iban_match.group(1)[-8:]
+                
+                # Build opaque account_id from sort code + account number
+                if info['account_number']:
+                    raw_id = f"hsbc:{info['sort_code'] or 'unknown'}:{info['account_number']}"
+                    info['account_id'] = hashlib.sha256(raw_id.encode()).hexdigest()[:12]
+                
+                # Build human-readable account name
+                if info['product_name']:
+                    # Map common HSBC product names to friendly display names
+                    product = info['product_name']
+                    savings_keywords = ['saver', 'savings', 'isa', 'deposit']
+                    if any(kw in product.lower() for kw in savings_keywords):
+                        info['account'] = 'HSBC Savings'
+                    else:
+                        # Current account (Bank Account, Student Bank Account, Graduate Bank Account)
+                        info['account'] = 'HSBC Current'
+                else:
+                    info['account'] = 'HSBC'
+                    
+        except Exception as e:
+            logger.warning(f"Failed to extract account info from {pdf_path}: {e}")
+        
+        return info
+    
     def parse_transactions_from_text(self, text: str) -> List[Transaction]:
         """
         This parser uses direct PDF word extraction, not text parsing.
@@ -166,6 +247,10 @@ class AdvancedHSBCParser(BaseBankParser):
         logger.info(f"Parsing HSBC PDF with pdfplumber word extraction: {pdf_path}")
         
         try:
+            # Step 0: Extract account identification from page 1
+            account_info = self._extract_account_info(pdf_path)
+            logger.info(f"Account: {account_info['account']} (id: {account_info['account_id']})")
+            
             # Step 1: Extract structured rows from all pages
             structured_rows = self._extract_rows_from_pdf(pdf_path)
             logger.info(f"Extracted {len(structured_rows)} structured rows from PDF")
@@ -188,6 +273,9 @@ class AdvancedHSBCParser(BaseBankParser):
                 
                 txn = self._parse_transaction_from_rows(group, current_date)
                 if txn:
+                    # Stamp account info on every transaction
+                    txn.account = account_info['account']
+                    txn.account_id = account_info['account_id']
                     transactions.append(txn)
                     current_date = txn.date
             
@@ -333,7 +421,7 @@ class AdvancedHSBCParser(BaseBankParser):
             skip_phrases = [
                 'Contact tel', 'see reverse', 'Text phone', 'www.hsbc',
                 'Your Statement', 'Account Nam', 'used by deaf',
-                'Your Bank Account', 'Payment type and details',
+                'Payment type and details',
                 'Pay m e nt', 't y pe and de t ails',
                 'Sortcode', 'Sheet Num', 'S ortco de', 'S he e t',
                 'Acco unt Num', 'Interest and Charges', 'Business Banking',
@@ -344,6 +432,12 @@ class AdvancedHSBCParser(BaseBankParser):
             desc_lower = desc.lower()
             if any(pat.lower() in desc_lower for pat in skip_phrases):
                 return False
+            
+            # Skip "Your [AccountType] Account" patterns (Bank, Graduate, Student, etc.)
+            # Uses regex to catch all account type variants: Your Bank Account, Your Graduate Bank Account, etc.
+            if re.search(r'your\s+.*?\baccount\b', desc_lower, re.IGNORECASE):
+                return False
+            
             # Skip standalone month names / header words (word-boundary match)
             # Only skip if the ENTIRE description is just a month or "details"
             standalone_skip = {
@@ -402,9 +496,35 @@ class AdvancedHSBCParser(BaseBankParser):
         return groups
     
     def _is_transaction_start(self, row: dict) -> bool:
-        """Check if a row starts a new transaction."""
+        """Check if a row starts a new transaction.
+        
+        Explicitly rejects header/footer rows to prevent them from being grouped
+        as transactions. This prevents "No date for transaction" warnings when
+        header rows appear at the start of extracted rows (e.g. after page breaks).
+        """
         desc = row['description'].strip()
         all_text = f"{row['date']} {desc}"
+        
+        # REJECT header/footer rows before considering transaction starts
+        # These are statement metadata, not transactions
+        header_skip_phrases = [
+            'Contact tel', 'see reverse', 'Text phone', 'www.hsbc',
+            'Your Statement', 'Account Nam', 'used by deaf',
+            'Payment type and details',
+            'Pay m e nt', 't y pe and de t ails',
+            'Sortcode', 'Sheet Num', 'S ortco de', 'S he e t',
+            'Acco unt Num', 'Interest and Charges', 'Business Banking',
+            'Personal Banking', 'Credit Interest', 'Overdraft interest',
+            'individual price', 'apply interest', 'Details of our',
+            'accrues during',
+        ]
+        desc_lower = desc.lower()
+        if any(phrase.lower() in desc_lower for phrase in header_skip_phrases):
+            return False
+        
+        # Reject "Your [AccountType] Account" patterns (Bank, Graduate, Student, etc.)
+        if re.search(r'your\s+.*?\baccount\b', desc_lower, re.IGNORECASE):
+            return False
         
         # BALANCE BROUGHT/CARRIED FORWARD
         if 'BALANCE' in all_text.upper() and ('BROUGHT' in all_text.upper() or 'CARRIED' in all_text.upper()):
@@ -518,7 +638,7 @@ class AdvancedHSBCParser(BaseBankParser):
         if not transaction_date:
             transaction_date = current_date
         if not transaction_date:
-            logger.warning(f"No date for transaction: {full_description[:50]}")
+            logger.debug(f"Skipping transaction with no date: {full_description[:50]}")
             return None
         
         # Parse amounts -- column position guarantees correct sign

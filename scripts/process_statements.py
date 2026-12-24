@@ -103,7 +103,13 @@ def main(input_dir: str, output_dir: str) -> bool:
             logger.error(f"Input directory does not exist: {input_dir}")
             return False
         
-        pdf_files = [f for f in os.listdir(input_dir) if f.lower().endswith('.pdf')]
+        # Recursively find PDF files in input directory and subdirectories
+        pdf_files = []
+        for dirpath, _dirnames, filenames in os.walk(input_dir):
+            for fname in filenames:
+                if fname.lower().endswith('.pdf'):
+                    rel_path = os.path.relpath(os.path.join(dirpath, fname), input_dir)
+                    pdf_files.append(rel_path)
         
         if not pdf_files:
             logger.warning(f"No PDF files found in {input_dir}")
@@ -124,7 +130,9 @@ def main(input_dir: str, output_dir: str) -> bool:
             
             if result['transactions']:
                 # Save individual file results (with currency info)
-                output_file = os.path.join(output_dir, f"{os.path.splitext(pdf_file)[0]}_transactions.json")
+                # Flatten relative path for output filename (e.g. "HSBC Savings/2025-12-04_Statement" -> "HSBC Savings_2025-12-04_Statement")
+                safe_stem = os.path.splitext(pdf_file)[0].replace(os.sep, '_')
+                output_file = os.path.join(output_dir, f"{safe_stem}_transactions.json")
                 with open(output_file, 'w') as f:
                     json.dump(result, f, indent=2)
                 
