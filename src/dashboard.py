@@ -27,45 +27,216 @@ logger = logging.getLogger(__name__)
 # Module-level function for parallel PDF processing
 # =============================================================================
 
+_STATEMENT_METADATA_FILENAME = ".statement_metadata.json"
+_STATEMENT_METADATA_SCHEMA_VERSION = 1
+
+
+def _blank_metadata_record(pdf_filename: str, reason=None) -> dict:
+    """Metadata record for a PDF whose statement metadata could not be read."""
+    return {
+        "source_pdf": pdf_filename,
+        "account_id": None,
+        "bank": None,
+        "kind": None,
+        "status": "unavailable",
+        "reason": reason,
+        "period_start": None,
+        "period_end": None,
+        "opening": None,
+        "closing": None,
+    }
+
+
+def _stable_parser_account_id(parser, pdf_path: str, transactions) -> Any:
+    """Parser account id, identical to the one on parsed transactions.
+
+    Prefers the id stamped on parsed transactions. When there are none (e.g. a
+    statement with zero rows), falls back to the parser's own account-info
+    lookup, which derives the id the same way. Returns None if neither works.
+    """
+    for txn in transactions or []:
+        account_id = getattr(txn, "account_id", None)
+        if account_id:
+            return account_id
+    info_fn = getattr(parser, "_extract_account_info", None)
+    if callable(info_fn):
+        try:
+            return (info_fn(pdf_path) or {}).get("account_id") or None
+        except Exception:
+            return None
+    return None
+
+
+def _parser_bank_and_kind(parser):
+    """Return (bank, ledger_kind) for a known parser; (None, None) otherwise.
+
+    Amex is a credit card (liability: printed amount owed is negated).
+    HSBC is a bank account (asset). Unknown parsers get no kind, so their
+    statements can never feed a balance.
+    """
+    from .parsers.amex_parser import AmexParser
+    from .parsers.advanced_hsbc_parser import AdvancedHSBCParser
+
+    if isinstance(parser, AmexParser):
+        return "amex", "liability"
+    if isinstance(parser, AdvancedHSBCParser):
+        return "hsbc", "asset"
+    return None, None
+
+
+def _statement_metadata_record(
+    parser, pdf_path: str, pdf_filename: str, transactions
+) -> dict:
+    """Extract explicit statement period and balances for one PDF.
+
+    Never raises and never touches the transactions: any failure is recorded
+    in the returned record as status 'unavailable' with a reason.
+    """
+    record = _blank_metadata_record(pdf_filename)
+    try:
+        bank, kind = _parser_bank_and_kind(parser)
+        record["bank"] = bank
+        record["kind"] = kind
+        if kind is None:
+            record["reason"] = "unknown statement account kind"
+            return record
+
+        account_id = _stable_parser_account_id(parser, pdf_path, transactions)
+        record["account_id"] = account_id
+        if not account_id:
+            record["reason"] = "parser account id unavailable"
+            return record
+
+        from .pdf_extractor import PDFExtractor
+        from .parsers.statement_metadata import extract_statement_metadata
+
+        text = PDFExtractor().extract_text(pdf_path)
+        result = extract_statement_metadata(
+            text, account_id=account_id, kind=kind, bank=bank
+        )
+        if not result.ok or result.statement is None:
+            record["reason"] = result.reason or "statement metadata not found"
+            return record
+
+        statement = result.statement
+        record.update(
+            status="ok",
+            reason=None,
+            bank=result.bank or bank,
+            period_start=statement.period_start.isoformat(),
+            period_end=statement.period_end.isoformat(),
+            opening=str(statement.opening),
+            closing=str(statement.closing),
+        )
+        return record
+    except Exception as e:
+        record["reason"] = f"metadata extraction error: {e}"
+        return record
+
+
 def _process_single_pdf(args: tuple) -> tuple:
     """
-    Process a single PDF file and return transactions.
-    
+    Process a single PDF file and return transactions and statement metadata.
+
     This function is defined at module level to enable ProcessPoolExecutor
     (which requires picklable functions).
-    
+
     Args:
         args: Tuple of (pdf_path, pdf_filename)
-        
+
     Returns:
-        Tuple of (pdf_filename, transactions_list, error_message_or_none)
+        Tuple of (pdf_filename, transactions_list, error_message_or_none,
+        metadata_record). The metadata record is always a dict (see
+        _blank_metadata_record for the shape); a metadata failure never
+        empties transactions_list.
     """
     pdf_path, pdf_filename = args
-    
+
     try:
         # Import here to avoid circular imports and ensure clean process state
         from .parsers.parser_factory import ParserFactory
-        
+
         parser_factory = ParserFactory()
         parser = parser_factory.create_parser(pdf_path=pdf_path)
-        
+
         if parser is None:
-            return (pdf_filename, [], "no suitable parser found")
-        
-        if hasattr(parser, 'parse_transactions_from_pdf'):
+            return (
+                pdf_filename,
+                [],
+                "no suitable parser found",
+                _blank_metadata_record(pdf_filename, "no suitable parser found"),
+            )
+
+        if hasattr(parser, "parse_transactions_from_pdf"):
             transactions = parser.parse_transactions_from_pdf(pdf_path)
         else:
             # Fallback - need to extract text/tables
             from .pdf_extractor import PDFExtractor
+
             extractor = PDFExtractor()
             text = extractor.extract_text(pdf_path)
             tables = extractor.extract_tables(pdf_path)
             transactions = parser.parse_transactions(text, tables)
-        
-        return (pdf_filename, transactions, None)
-        
+
+        metadata = _statement_metadata_record(
+            parser, pdf_path, pdf_filename, transactions
+        )
+        return (pdf_filename, transactions, None, metadata)
+
     except Exception as e:
-        return (pdf_filename, [], str(e))
+        return (pdf_filename, [], str(e), _blank_metadata_record(pdf_filename, str(e)))
+
+
+def _build_statement_metadata_payload(records) -> dict:
+    """Assemble the on-disk statement metadata payload from per-PDF records.
+
+    Money is kept as Decimal strings and dates as ISO strings (no floats).
+    'accounts' holds per-account diagnostics derived from 'records'.
+    """
+    records = [dict(r) for r in records]
+    accounts = {}
+    for record in records:
+        account_id = record.get("account_id")
+        if not account_id:
+            continue
+        entry = accounts.setdefault(
+            account_id,
+            {
+                "kind": record.get("kind"),
+                "bank": record.get("bank"),
+                "ok_statements": 0,
+                "unavailable_statements": 0,
+                "reasons": [],
+            },
+        )
+        if record.get("status") == "ok":
+            entry["ok_statements"] += 1
+        else:
+            entry["unavailable_statements"] += 1
+            reason = record.get("reason")
+            if reason and reason not in entry["reasons"]:
+                entry["reasons"].append(reason)
+    return {
+        "schema_version": _STATEMENT_METADATA_SCHEMA_VERSION,
+        "records": records,
+        "accounts": accounts,
+    }
+
+
+def _coerce_date(value):
+    """Return a date from a datetime, date or ISO string; None if unreadable."""
+    from datetime import date as _date
+
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, _date):
+        return value
+    if isinstance(value, str):
+        try:
+            return _date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
 
 
 def _detect_inter_account_transfers(transactions: list, date_tolerance_days: int = 3) -> int:
@@ -198,6 +369,10 @@ class FinancialDashboard:
         )
         
         self.categorized_data = []
+        self.statement_coverage = (
+            None  # StatementCoverage or None (see build_statement_coverage)
+        )
+        self.statement_coverage_notes: List[str] = []
         self.currency_symbol = '£'  # Default currency symbol
         self.currency_code = 'GBP'  # Default currency code
         self.load_data()
@@ -260,101 +435,288 @@ class FinancialDashboard:
         with open(meta_path, 'w') as f:
             json.dump({'source_pdfs': sorted(pdf_filenames)}, f, indent=2)
     
+    def _get_statement_metadata_path(self):
+        """Return the path to the hidden statement metadata file."""
+        categorized_path = config.get("data.categorized", "./data/categorized")
+        return os.path.join(categorized_path, _STATEMENT_METADATA_FILENAME)
+
+    def _read_statement_metadata(self):
+        """Read the statement metadata payload. None if absent or unreadable."""
+        path = self._get_statement_metadata_path()
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r") as f:
+                data = json.load(f)
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_statement_metadata(self, records):
+        """Persist per-PDF statement metadata separately from transactions."""
+        path = self._get_statement_metadata_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(_build_statement_metadata_payload(records), f, indent=2)
+
+    def _prune_statement_metadata(self, current_pdfs):
+        """Drop metadata for PDFs no longer in raw/. Transactions are kept."""
+        payload = self._read_statement_metadata() or {}
+        records = [
+            r
+            for r in payload.get("records", [])
+            if isinstance(r, dict) and r.get("source_pdf") in current_pdfs
+        ]
+        self._write_statement_metadata(records)
+
+    def build_statement_coverage(self, transactions=None, today=None):
+        """Build StatementCoverage from statement metadata and classified rows.
+
+        Args:
+            transactions: classified rows (dicts with date, amount, account_id).
+                Defaults to self.categorized_data.
+            today: fixed clock for the coverage domain. Defaults to date.today().
+
+        Returns:
+            (coverage, notes). coverage is None when it cannot be built. Notes
+            describe gaps (e.g. accounts without statement metadata). Legacy
+            float amounts are converted with Decimal(str(...)).
+        """
+        from datetime import date as _date
+        from decimal import Decimal, InvalidOperation
+        from .statement_coverage import (
+            Account as CovAccount,
+            Statement as CovStatement,
+            StatementCoverage,
+            Transaction as CovTransaction,
+        )
+
+        notes: List[str] = []
+        today = today or _date.today()
+        rows = self.categorized_data if transactions is None else transactions
+
+        payload = self._read_statement_metadata()
+        if payload is None:
+            notes.append(
+                "Statement metadata missing; it is rebuilt on the next processing run."
+            )
+            payload = {}
+        records = [r for r in payload.get("records", []) if isinstance(r, dict)]
+
+        kinds = {}
+        statements = []
+        unreadable = 0
+        for record in records:
+            account_id = record.get("account_id")
+            if not account_id:
+                continue
+            if record.get("kind") in ("asset", "liability"):
+                kinds.setdefault(account_id, record["kind"])
+            if record.get("status") != "ok":
+                continue
+            try:
+                statements.append(
+                    CovStatement(
+                        account_id=account_id,
+                        period_start=_date.fromisoformat(record["period_start"]),
+                        period_end=_date.fromisoformat(record["period_end"]),
+                        opening=Decimal(record["opening"]),
+                        closing=Decimal(record["closing"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError, InvalidOperation):
+                unreadable += 1
+        if unreadable:
+            notes.append(
+                f"{unreadable} statement metadata record(s) unreadable and skipped."
+            )
+
+        txns = []
+        unlinked = bad_rows = 0
+        for row in rows:
+            account_id = row.get("account_id")
+            if not account_id:
+                unlinked += 1
+                continue
+            posted_on = _coerce_date(row.get("date"))
+            try:
+                amount = Decimal(str(row.get("amount")))
+            except (InvalidOperation, TypeError, ValueError):
+                amount = None
+            if posted_on is None or amount is None or not amount.is_finite():
+                bad_rows += 1
+                continue
+            txns.append(
+                CovTransaction(
+                    account_id=account_id, posted_on=posted_on, amount=amount
+                )
+            )
+        if unlinked:
+            notes.append(
+                f"{unlinked} transaction(s) have no account id and are excluded from reconciliation."
+            )
+        if bad_rows:
+            notes.append(
+                f"{bad_rows} transaction(s) with unreadable date or amount are excluded from reconciliation."
+            )
+
+        account_ids = sorted(set(kinds) | {t.account_id for t in txns})
+        if not account_ids:
+            notes.append("No imported accounts; statement coverage unavailable.")
+            return None, notes
+        accounts = []
+        for account_id in account_ids:
+            kind = kinds.get(account_id)
+            if kind is None:
+                # Unknown account: it has no statement metadata, so it has no
+                # coverage and blocks the common month. It never feeds a total.
+                notes.append(
+                    f"Account {account_id} has no statement metadata and is unavailable."
+                )
+                kind = "asset"
+            accounts.append(CovAccount(account_id, kind))
+
+        try:
+            coverage = StatementCoverage(accounts, statements, txns, today=today)
+        except ValueError as e:
+            notes.append(f"Statement coverage unavailable: {e}")
+            return None, notes
+        return coverage, notes
+
+    def _refresh_statement_coverage(self, transactions):
+        """Set self.statement_coverage and self.statement_coverage_notes."""
+        try:
+            self.statement_coverage, self.statement_coverage_notes = (
+                self.build_statement_coverage(transactions)
+            )
+        except Exception as e:
+            logger.error(f"Statement coverage build failed: {e}")
+            self.statement_coverage = None
+            self.statement_coverage_notes = [f"Statement coverage unavailable: {e}"]
+
     def auto_process_bank_statements(self):
         """Automatically process any new bank statements in data/raw/"""
         try:
-            raw_path = config.get('data.raw', './data/raw')
-            processed_path = config.get('data.processed', './data/processed')
-            categorized_path = config.get('data.categorized', './data/categorized')
-            
+            raw_path = config.get("data.raw", "./data/raw")
+            processed_path = config.get("data.processed", "./data/processed")
+            categorized_path = config.get("data.categorized", "./data/categorized")
+
             # Recursively discover PDF files in raw directory and subdirectories
             pdf_files = []
             for dirpath, _dirnames, filenames in os.walk(raw_path):
                 for fname in filenames:
-                    if fname.lower().endswith('.pdf'):
+                    if fname.lower().endswith(".pdf"):
                         # Store as relative path from raw_path (e.g. "HSBC Savings/2025-12-04_Statement.pdf")
-                        rel_path = os.path.relpath(os.path.join(dirpath, fname), raw_path)
+                        rel_path = os.path.relpath(
+                            os.path.join(dirpath, fname), raw_path
+                        )
                         pdf_files.append(rel_path)
-            
+
             if not pdf_files:
                 logger.info("No PDF bank statements found in data/raw/")
                 return False
-            
+
             # --- Cache check ---
             if not self.force_reprocess:
-                cached_file = os.path.join(categorized_path, 'all_categorized_transactions.json')
+                cached_file = os.path.join(
+                    categorized_path, "all_categorized_transactions.json"
+                )
                 cached_pdfs = self._get_cached_pdf_set()
                 current_pdfs = set(pdf_files)
-                
+
                 if cached_pdfs is not None and os.path.exists(cached_file):
                     new_pdfs = current_pdfs - cached_pdfs
-                    if not new_pdfs:
+                    removed_pdfs = cached_pdfs - current_pdfs
+                    if not new_pdfs and self._read_statement_metadata() is None:
+                        # Existing install: transactions are cached but statement
+                        # metadata was never written. Rebuild once from the PDFs.
+                        print(
+                            "\n📄 Statement metadata missing. Re-processing once to build it..."
+                        )
+                    elif not new_pdfs:
+                        if removed_pdfs:
+                            # Removed PDFs only drop their statement metadata.
+                            # Cached transactions are kept (never silently deleted).
+                            self._prune_statement_metadata(current_pdfs)
                         # Cache is up to date — skip processing
                         # Count transactions from the cached file for the message
                         try:
-                            with open(cached_file, 'r') as f:
+                            with open(cached_file, "r") as f:
                                 cached_data = json.load(f)
                             if isinstance(cached_data, list):
                                 txn_count = len(cached_data)
-                            elif isinstance(cached_data, dict) and 'transactions' in cached_data:
-                                txn_count = len(cached_data['transactions'])
+                            elif (
+                                isinstance(cached_data, dict)
+                                and "transactions" in cached_data
+                            ):
+                                txn_count = len(cached_data["transactions"])
                             else:
-                                txn_count = '?'
+                                txn_count = "?"
                         except Exception:
-                            txn_count = '?'
-                        
-                        print(f"\n📄 Using cached data ({txn_count} transactions from {len(current_pdfs)} PDFs).")
+                            txn_count = "?"
+
+                        print(
+                            f"\n📄 Using cached data ({txn_count} transactions from {len(current_pdfs)} PDFs)."
+                        )
                         print(f"   Use --reprocess to re-extract from PDFs.\n")
                         return None
                     else:
-                        print(f"\n📄 New PDF(s) detected: {', '.join(sorted(new_pdfs))}. Re-processing all statements...")
+                        print(
+                            f"\n📄 New PDF(s) detected: {', '.join(sorted(new_pdfs))}. Re-processing all statements..."
+                        )
             else:
                 print(f"\n📄 --reprocess flag set. Re-processing all statements...")
-            
-            logger.info(f"Found {len(pdf_files)} PDF bank statements. Auto-processing...")
-            
+
+            logger.info(
+                f"Found {len(pdf_files)} PDF bank statements. Auto-processing..."
+            )
+
             # Import processing modules
             from .pdf_extractor import PDFExtractor
             from .parsers.parser_factory import ParserFactory
             from .rule_categorizer import RuleCategorizer
-            
+
             # Create directories
             os.makedirs(processed_path, exist_ok=True)
             os.makedirs(categorized_path, exist_ok=True)
-            
+
             # Step 1: Extract and parse transactions from PDFs
             parser_factory = ParserFactory()
             all_transactions = []
             failed_pdfs = []
-            
+            metadata_records = []
+
             print(f"\n📄 Processing {len(pdf_files)} PDF statements...")
-            
+
             # Prepare arguments for processing
             pdf_args = [
                 (os.path.join(raw_path, pdf_file), pdf_file)
                 for pdf_file in sorted(pdf_files)
             ]
-            
+
             # Try parallel processing first, fall back to sequential if it fails
             use_parallel = True
-            
+
             if use_parallel and len(pdf_files) > 1:
                 try:
                     from concurrent.futures import ProcessPoolExecutor, as_completed
-                    
+
                     max_workers = min(4, len(pdf_files))
-                    
+
                     with ProcessPoolExecutor(max_workers=max_workers) as executor:
                         future_to_pdf = {
                             executor.submit(_process_single_pdf, args): args[1]
                             for args in pdf_args
                         }
-                        
+
                         for future in as_completed(future_to_pdf):
                             pdf_filename = future_to_pdf[future]
                             try:
-                                filename, transactions, error = future.result()
-                                
+                                filename, transactions, error, metadata = (
+                                    future.result()
+                                )
+                                metadata_records.append(metadata)
+
                                 if error:
                                     print(f"  ❌  {filename}: {error}")
                                     failed_pdfs.append(filename)
@@ -362,26 +724,35 @@ class FinancialDashboard:
                                     print(f"  ⚠️  {filename}: 0 transactions - SKIPPED")
                                     failed_pdfs.append(filename)
                                 else:
-                                    print(f"  ✅  {filename}: {len(transactions)} transactions")
+                                    print(
+                                        f"  ✅  {filename}: {len(transactions)} transactions"
+                                    )
                                     all_transactions.extend(transactions)
-                                    
+
                             except Exception as e:
                                 print(f"  ❌  {pdf_filename}: error - {e}")
                                 failed_pdfs.append(pdf_filename)
+                                metadata_records.append(
+                                    _blank_metadata_record(pdf_filename, str(e))
+                                )
                                 logger.error(f"Error processing {pdf_filename}: {e}")
-                                
+
                 except Exception as e:
-                    logger.warning(f"Parallel processing failed ({e}), falling back to sequential")
+                    logger.warning(
+                        f"Parallel processing failed ({e}), falling back to sequential"
+                    )
                     use_parallel = False
                     all_transactions = []
                     failed_pdfs = []
-            
+                    metadata_records = []
+
             # Sequential fallback
             if not use_parallel or len(pdf_files) == 1:
                 for args in pdf_args:
                     pdf_path, pdf_filename = args
-                    filename, transactions, error = _process_single_pdf(args)
-                    
+                    filename, transactions, error, metadata = _process_single_pdf(args)
+                    metadata_records.append(metadata)
+
                     if error:
                         print(f"  ❌  {filename}: {error}")
                         failed_pdfs.append(filename)
@@ -391,42 +762,52 @@ class FinancialDashboard:
                     else:
                         print(f"  ✅  {filename}: {len(transactions)} transactions")
                         all_transactions.extend(transactions)
-            
+
             # Summary
             success_count = len(pdf_files) - len(failed_pdfs)
-            print(f"\n📊 Processed {success_count}/{len(pdf_files)} PDFs: {len(all_transactions)} total transactions")
+            print(
+                f"\n📊 Processed {success_count}/{len(pdf_files)} PDFs: {len(all_transactions)} total transactions"
+            )
             if failed_pdfs:
                 print(f"⚠️  Failed: {', '.join(failed_pdfs)}")
-            
+
+            # Statement metadata is kept in its own hidden file, separate from
+            # transactions, so it is written even when no transactions parse.
+            self._write_statement_metadata(metadata_records)
+
             if not all_transactions:
                 logger.warning("No transactions extracted from PDF files")
                 return None
-            
+
             # Step 2: Save processed transactions
             processed_data = []
             for txn in all_transactions:
-                processed_data.append({
-                    'date': txn.date.isoformat(),
-                    'description': txn.description,
-                    'amount': txn.amount,
-                    'balance': txn.balance,
-                    'transaction_type': txn.transaction_type,
-                    'payment_method': txn.payment_method,
-                    'raw_description': txn.raw_description,
-                    'reference': txn.reference,
-                    'account': txn.account,
-                    'account_id': txn.account_id,
-                })
-            
-            processed_file = os.path.join(processed_path, 'all_transactions.json')
-            with open(processed_file, 'w') as f:
+                processed_data.append(
+                    {
+                        "date": txn.date.isoformat(),
+                        "description": txn.description,
+                        "amount": txn.amount,
+                        "balance": txn.balance,
+                        "transaction_type": txn.transaction_type,
+                        "payment_method": txn.payment_method,
+                        "raw_description": txn.raw_description,
+                        "reference": txn.reference,
+                        "account": txn.account,
+                        "account_id": txn.account_id,
+                    }
+                )
+
+            processed_file = os.path.join(processed_path, "all_transactions.json")
+            with open(processed_file, "w") as f:
                 json.dump(processed_data, f, indent=2, default=str)
-            
+
             logger.info(f"Saved {len(processed_data)} processed transactions")
-            
+
             # Step 3: Categorize transactions using RuleCategorizer
             categorizer = RuleCategorizer()
-            categorized_transactions = categorizer.categorize_transactions(all_transactions)
+            categorized_transactions = categorizer.categorize_transactions(
+                all_transactions
+            )
 
             # Step 3b: Detect inter-account transfers
             transfer_pairs = _detect_inter_account_transfers(categorized_transactions)
@@ -434,96 +815,130 @@ class FinancialDashboard:
                 print(f"🔄 Detected {transfer_pairs} inter-account transfer pairs")
 
             # Step 4: Save categorized transactions (cache)
-            categorized_file = os.path.join(categorized_path, 'all_categorized_transactions.json')
-            with open(categorized_file, 'w') as f:
+            categorized_file = os.path.join(
+                categorized_path, "all_categorized_transactions.json"
+            )
+            with open(categorized_file, "w") as f:
                 json.dump(categorized_transactions, f, indent=2, default=str)
 
-            logger.info(f"Auto-processing complete! Categorized {len(categorized_transactions)} transactions")
+            logger.info(
+                f"Auto-processing complete! Categorized {len(categorized_transactions)} transactions"
+            )
 
             # Step 5: Write cache metadata so next startup can skip re-processing
             self._write_cache_meta(pdf_files)
 
             # Count ML vs unknown predictions
-            ml_predictions = sum(1 for t in categorized_transactions if t.get('category') != 'unknown')
+            ml_predictions = sum(
+                1 for t in categorized_transactions if t.get("category") != "unknown"
+            )
             unknown_predictions = len(categorized_transactions) - ml_predictions
-            logger.info(f"ML categorized: {ml_predictions}, Unknown: {unknown_predictions}")
+            logger.info(
+                f"ML categorized: {ml_predictions}, Unknown: {unknown_predictions}"
+            )
 
-            if hasattr(categorizer, 'is_trained') and not getattr(categorizer, 'is_trained'):
+            if hasattr(categorizer, "is_trained") and not getattr(
+                categorizer, "is_trained"
+            ):
                 logger.info("💡 ML model not trained (rule-based categorizer in use)")
 
             # Return categorized transactions directly to avoid JSON round-trip
             return categorized_transactions
-            
+
         except Exception as e:
             logger.error(f"Auto-processing failed: {e}")
             return None
 
     def load_data(self):
         """Load categorized transaction data and detect currency. Auto-process if needed."""
-        categorized_path = config.get('data.categorized', './data/categorized')
+        categorized_path = config.get("data.categorized", "./data/categorized")
         # First, try auto-processing any new bank statements
         processing_result = self.auto_process_bank_statements()
 
         # If we got data directly from processing, use it (skip JSON read)
-        if processing_result is not None and isinstance(processing_result, list) and len(processing_result) > 0:
-            logger.info(f"Using {len(processing_result)} transactions from processing (no JSON re-read)")
+        if (
+            processing_result is not None
+            and isinstance(processing_result, list)
+            and len(processing_result) > 0
+        ):
+            logger.info(
+                f"Using {len(processing_result)} transactions from processing (no JSON re-read)"
+            )
             data = processing_result
         else:
             if processing_result is None:
                 # Check if stale cached data exists
-                target_file = os.path.join(categorized_path, 'all_categorized_transactions.json')
+                target_file = os.path.join(
+                    categorized_path, "all_categorized_transactions.json"
+                )
                 if not os.path.exists(target_file):
                     print("⚠️  No cached data available. Dashboard will be empty.")
                     self.categorized_data = []
-                    self.currency_symbol = '£'
-                    self.currency_code = 'GBP'
+                    self.currency_symbol = "£"
+                    self.currency_code = "GBP"
+                    self._refresh_statement_coverage([])
                     return
 
             # Look for the most recent categorized data file
             try:
-                files = [f for f in os.listdir(categorized_path) if f.endswith('.json')]
+                files = [f for f in os.listdir(categorized_path) if f.endswith(".json")]
                 if files:
                     # Try to find the combined file first
-                    if 'all_categorized_transactions.json' in files:
-                        file_path = os.path.join(categorized_path, 'all_categorized_transactions.json')
+                    if "all_categorized_transactions.json" in files:
+                        file_path = os.path.join(
+                            categorized_path, "all_categorized_transactions.json"
+                        )
                     else:
-                        latest_file = max(files, key=lambda f: os.path.getctime(os.path.join(categorized_path, f)))
+                        latest_file = max(
+                            files,
+                            key=lambda f: os.path.getctime(
+                                os.path.join(categorized_path, f)
+                            ),
+                        )
                         file_path = os.path.join(categorized_path, latest_file)
-                    
-                    with open(file_path, 'r') as f:
+
+                    with open(file_path, "r") as f:
                         data = json.load(f)
                 else:
-                    logger.warning("No categorized data files found. Run processing and categorization first.")
+                    logger.warning(
+                        "No categorized data files found. Run processing and categorization first."
+                    )
                     self.categorized_data = []
-                    self.currency_symbol = '£'
-                    self.currency_code = 'GBP'
+                    self.currency_symbol = "£"
+                    self.currency_code = "GBP"
+                    self._refresh_statement_coverage([])
                     return
             except Exception as e:
                 logger.error(f"Error loading data: {e}")
                 import traceback
+
                 traceback.print_exc()
 
         # Handle both old format (list of transactions) and new format (dict with metadata)
-        if isinstance(data, dict) and 'transactions' in data:
-            transactions = data['transactions']
-            if 'currency' in data:
-                currency_info = data['currency']
-                self.currency_symbol = currency_info.get('symbol', '£')
-                self.currency_code = currency_info.get('iso_code', 'GBP')
-                logger.info(f"Loaded currency: {self.currency_symbol} ({self.currency_code})")
+        if isinstance(data, dict) and "transactions" in data:
+            transactions = data["transactions"]
+            if "currency" in data:
+                currency_info = data["currency"]
+                self.currency_symbol = currency_info.get("symbol", "£")
+                self.currency_code = currency_info.get("iso_code", "GBP")
+                logger.info(
+                    f"Loaded currency: {self.currency_symbol} ({self.currency_code})"
+                )
         else:
             transactions = data
-            self.currency_symbol = '£'
-            self.currency_code = 'GBP'
+            self.currency_symbol = "£"
+            self.currency_code = "GBP"
 
         # Parse date strings to datetime objects if needed
         for txn in transactions:
-            if isinstance(txn['date'], str):
+            if isinstance(txn["date"], str):
                 try:
-                    txn['date'] = datetime.fromisoformat(txn['date'].replace('Z', '+00:00'))
+                    txn["date"] = datetime.fromisoformat(
+                        txn["date"].replace("Z", "+00:00")
+                    )
                 except ValueError:
                     try:
-                        txn['date'] = datetime.strptime(txn['date'], '%Y-%m-%d')
+                        txn["date"] = datetime.strptime(txn["date"], "%Y-%m-%d")
                     except ValueError:
                         logger.warning(f"Could not parse date: {txn['date']}")
 
@@ -531,6 +946,7 @@ class FinancialDashboard:
 
         # Ensure every transaction has a txn_id (may be absent in older caches)
         from .rule_categorizer import assign_txn_ids, TransactionOverrideStore
+
         assign_txn_ids(self.categorized_data)
 
         # Apply any per-transaction overrides saved by the user
@@ -539,9 +955,12 @@ class FinancialDashboard:
         if applied:
             logger.info(f"Applied {applied} per-transaction overrides from store")
 
+        # Statement coverage is built from statement metadata plus these rows
+        self._refresh_statement_coverage(self.categorized_data)
+
         if self.categorized_data:
             logger.info(f"Loaded {len(self.categorized_data)} transactions")
-    
+
     def _get_account_filter_options(self):
         """Build account dropdown options from loaded transaction data."""
         options = [{'label': 'All Accounts', 'value': 'all'}]
