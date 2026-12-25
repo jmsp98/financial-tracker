@@ -38,14 +38,19 @@ _AMEX_SUMMARY_RE = re.compile(
     r"£([\d,]+\.\d{2})\s*-\s*£([\d,]+\.\d{2})\s*\+\s*£([\d,]+\.\d{2})\s*=\s*£([\d,]+\.\d{2})"
 )
 
-# HSBC: "Statement period 1 Aug 2024 to 31 Aug 2024" (format unverified on real PDFs)
+# HSBC may print the date range at the start of a header line without a label.
 _HSBC_PERIOD_RE = re.compile(
-    r"Statement\s+(?:period|date)s?:?\s+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\s*(?:to|-|–)\s*"
-    r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})",
-    re.IGNORECASE,
+    r"(?:Statement[ \t]+(?:period|date)s?:?[ \t]+|^[ \t]*)"
+    r"(\d{1,2})[ \t]+([A-Za-z]{3,9})(?:[ \t]+(\d{4}))?"
+    r"[ \t]*(?:to|-|–)[ \t]*(\d{1,2})[ \t]+([A-Za-z]{3,9})[ \t]+(\d{4})\b",
+    re.IGNORECASE | re.MULTILINE,
 )
-_HSBC_OPENING_RE = re.compile(r"BALANCE\s+BROUGHT\s+FORWARD\s+" + _MONEY, re.IGNORECASE)
-_HSBC_CLOSING_RE = re.compile(r"BALANCE\s+CARRIED\s+FORWARD\s+" + _MONEY, re.IGNORECASE)
+_HSBC_OPENING_RE = re.compile(
+    r"BALANCE[ \t]*BROUGHT[ \t]*FORWARD[ \t.]+" + _MONEY, re.IGNORECASE
+)
+_HSBC_CLOSING_RE = re.compile(
+    r"BALANCE[ \t]*CARRIED[ \t]*FORWARD[ \t.]+" + _MONEY, re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -68,19 +73,11 @@ def _money(text: str) -> Decimal:
 
 
 def _parse_month(name: str) -> Optional[int]:
+    if name.lower() == "sept":
+        return 9
     for fmt in ("%B", "%b"):
         try:
             return datetime.strptime(name.title(), fmt).month
-        except ValueError:
-            continue
-    return None
-
-
-def _parse_hsbc_date(text: str) -> Optional[date]:
-    text = " ".join(text.split())
-    for fmt in ("%d %B %Y", "%d %b %Y"):
-        try:
-            return datetime.strptime(text.title(), fmt).date()
         except ValueError:
             continue
     return None
@@ -139,10 +136,12 @@ def _extract_hsbc(text: str, tables, account_id: str, kind: str) -> StatementExt
     pm = _HSBC_PERIOD_RE.search(haystack)
     if not pm:
         return StatementExtraction.fail("HSBC statement period not found", "hsbc")
-    start = _parse_hsbc_date(pm.group(1))
-    end = _parse_hsbc_date(pm.group(2))
-    if start is None or end is None:
+    sd, sm_text, sy, ed, em_text, ey = pm.groups()
+    sm, em = _parse_month(sm_text), _parse_month(em_text)
+    if sm is None or em is None:
         return StatementExtraction.fail("HSBC period dates unreadable", "hsbc")
+    end = date(int(ey), em, int(ed))
+    start = date(int(sy) if sy else int(ey) - (sm > em), sm, int(sd))
     om = _HSBC_OPENING_RE.search(text) or _HSBC_OPENING_RE.search(haystack)
     closing_matches = list(_HSBC_CLOSING_RE.finditer(text)) or list(
         _HSBC_CLOSING_RE.finditer(haystack)

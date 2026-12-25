@@ -333,3 +333,196 @@ def test_combined_balance_matches_reconciled_statements():
         BANK: Decimal("2650.00"),
         CARD: Decimal("-100.00"),
     }
+
+
+# --- Card payment handling (receipts, card-side missing, proposals) -------
+
+import json
+
+from src.card_payment_review import (
+    CardPaymentReviewStore,
+    SchemaVersionError,
+    proposal_id,
+)
+
+OTHER_START = date(2025, 2, 1)
+OTHER_END = date(2025, 2, 28)
+
+
+def pair_rows(debit_desc="FASTPAY 4471"):
+    """Unguarded bank debit and matching card receipt, both in March."""
+    return [
+        row(BANK, "2025-03-02", "2000.00", "ACME PAYROLL", category="salary"),
+        row(BANK, "2025-03-10", "-300.00", debit_desc),
+        row(CARD, "2025-03-11", "300.00", "PAYMENT RECEIVED", account_kind="credit_card"),
+        row(CARD, "2025-03-04", "-120.00", "SHOP ALPHA", account_kind="credit_card"),
+    ]
+
+
+def test_unmatched_identified_amex_receipt_is_not_income_or_review():
+    rows = [
+        row(BANK, "2025-03-02", "2000.00", "ACME PAYROLL", category="salary"),
+        row(CARD, "2025-03-11", "300.00", "PAYMENT RECEIVED", account_kind="credit_card"),
+    ]
+    result = reconcile(rows, coverage=march_coverage())
+    p = result.period
+    assert p.income.amount == Decimal("2000.00")
+    assert p.spending.amount == Decimal("0")
+    kinds = {item.kind for item in p.needs_review}
+    assert "unclassified_inflow" not in kinds
+    receipt = [r for r in p.transactions if r.account_id == CARD][0]
+    assert receipt.flow == "ignored"
+    assert receipt.label == "Card payment received – not income"
+    assert any("no matching bank debit" in w for w in result.warnings)
+
+
+def test_card_named_debit_without_card_side_is_non_spending_movement():
+    rows = [row(BANK, "2025-03-12", "-300.00", "AMEX DIRECT DEBIT")]
+    result = reconcile(rows, coverage=march_coverage())
+    p = result.period
+    assert p.spending.amount == Decimal("0")
+    assert p.coverage_complete is False
+    (movement,) = p.transactions
+    assert movement.flow == "card_payment"
+    assert movement.confidence == "uncertain"
+    assert "card_side_missing" in {item.kind for item in p.needs_review}
+    assert any("card-side import" in w for w in result.warnings)
+
+
+def test_historical_card_side_warning_not_emitted_outside_period():
+    rows = [row(BANK, "2025-02-12", "-300.00", "AMEX DIRECT DEBIT")]
+    result = reconcile(rows, coverage=march_coverage())
+    assert result.warnings == ()
+    assert result.period.coverage_complete is True
+    assert result.period.transactions == ()
+
+
+def test_historical_receipt_warning_not_emitted_outside_period():
+    rows = [
+        row(CARD, "2025-02-11", "300.00", "PAYMENT RECEIVED", account_kind="credit_card"),
+    ]
+    # Viewing March: the February receipt is history and must not warn.
+    result = reconcile(rows, coverage=march_coverage())
+    assert result.warnings == ()
+    assert result.period.coverage_complete is True
+    # Viewing February: the same receipt is in scope and does warn.
+    own = reconcile(rows, start=OTHER_START, end=OTHER_END, coverage=march_coverage())
+    assert any("no matching bank debit" in w for w in own.warnings)
+
+
+def test_unguarded_unique_pair_is_proposed_not_deducted():
+    result = reconcile(pair_rows(), coverage=march_coverage())
+    assert len(result.card_payment_proposals) == 1
+    proposal = result.card_payment_proposals[0]
+    assert proposal.amount == Decimal("300.00")
+    assert proposal.proposal_id == proposal_id(
+        proposal.outflow_fingerprint, proposal.inflow_fingerprint
+    )
+    # Still an ordinary outflow: 120 purchase + 300 unconfirmed debit.
+    assert result.period.spending.amount == Decimal("420.00")
+    assert "card_payment_proposed" in {i.kind for i in result.period.needs_review}
+
+
+def test_confirmed_decision_applies_card_payment(tmp_path):
+    store = CardPaymentReviewStore(tmp_path / ".card_payment_review.json")
+    first = reconcile(pair_rows(), coverage=march_coverage())
+    proposal = first.card_payment_proposals[0]
+    store.record(
+        outflow_fingerprint=proposal.outflow_fingerprint,
+        inflow_fingerprint=proposal.inflow_fingerprint,
+        decision="confirm",
+    )
+    result = reconcile(
+        pair_rows(),
+        coverage=march_coverage(),
+        card_payment_decisions=store.read(),
+    )
+    assert result.card_payment_proposals == ()
+    assert result.stale_card_payment_decisions == ()
+    assert result.period.spending.amount == Decimal("120.00")
+    assert "card_payment" in set(flows(result).values())
+
+
+def test_rejected_decision_is_never_proposed_or_applied(tmp_path):
+    store = CardPaymentReviewStore(tmp_path / "cpr.json")
+    first = reconcile(pair_rows(), coverage=march_coverage())
+    proposal = first.card_payment_proposals[0]
+    store.record(
+        outflow_fingerprint=proposal.outflow_fingerprint,
+        inflow_fingerprint=proposal.inflow_fingerprint,
+        decision="reject",
+    )
+    result = reconcile(
+        pair_rows(), coverage=march_coverage(), card_payment_decisions=store.read()
+    )
+    assert result.card_payment_proposals == ()
+    assert result.stale_card_payment_decisions == ()
+    assert result.period.spending.amount == Decimal("420.00")
+
+
+def test_decision_goes_stale_when_a_twin_debit_appears(tmp_path):
+    store = CardPaymentReviewStore(tmp_path / "cpr.json")
+    proposal = reconcile(pair_rows(), coverage=march_coverage()).card_payment_proposals[0]
+    store.record(
+        outflow_fingerprint=proposal.outflow_fingerprint,
+        inflow_fingerprint=proposal.inflow_fingerprint,
+        decision="confirm",
+    )
+    rows = pair_rows() + [row(BANK, "2025-03-12", "-300.00", "OTHER TRANSFER")]
+    result = reconcile(rows, coverage=march_coverage(), card_payment_decisions=store.read())
+    assert result.stale_card_payment_decisions == (proposal.proposal_id,)
+    assert result.card_payment_proposals == ()
+    assert "card_payment" not in set(flows(result).values())
+    assert any("Ambiguous" in w for w in result.warnings)
+
+
+def test_proposals_are_scoped_to_selected_period():
+    rows = [
+        row(BANK, "2025-02-10", "-75.00", "FASTPAY 1"),
+        row(CARD, "2025-02-11", "75.00", "PAYMENT RECEIVED", account_kind="credit_card"),
+    ]
+    result = reconcile(rows, coverage=march_coverage())
+    assert result.card_payment_proposals == ()
+    assert result.warnings == ()
+
+
+def test_proposal_ids_are_stable_across_reimport_order():
+    a = reconcile(pair_rows(), coverage=march_coverage()).card_payment_proposals
+    b = reconcile(list(reversed(pair_rows())), coverage=march_coverage()).card_payment_proposals
+    assert [p.proposal_id for p in a] == [p.proposal_id for p in b]
+
+
+def test_store_round_trip_and_forget(tmp_path):
+    path = tmp_path / ".card_payment_review.json"
+    store = CardPaymentReviewStore(path)
+    assert store.read() == ()
+    store.record(outflow_fingerprint="o1", inflow_fingerprint="i1", decision="reject")
+    store.record(outflow_fingerprint="o1", inflow_fingerprint="i1", decision="confirm")
+    (only,) = store.read()
+    assert only.decision == "confirm"
+    assert only.proposal_id == proposal_id("o1", "i1")
+    assert store.forget(outflow_fingerprint="o1", inflow_fingerprint="i1") is True
+    assert store.read() == ()
+    assert store.forget(outflow_fingerprint="o1", inflow_fingerprint="i1") is False
+
+
+def test_store_holds_no_descriptions_or_amounts(tmp_path):
+    path = tmp_path / "cpr.json"
+    CardPaymentReviewStore(path).record(
+        outflow_fingerprint="o1", inflow_fingerprint="i1", decision="confirm"
+    )
+    doc = json.loads(path.read_text())
+    assert doc["schemaVersion"] == 1
+    text = path.read_text()
+    assert "FASTPAY" not in text and "300" not in text
+
+
+def test_store_rejects_unknown_schema_and_decision(tmp_path):
+    path = tmp_path / "cpr.json"
+    path.write_text(json.dumps({"schemaVersion": 99, "decisions": []}))
+    with pytest.raises(SchemaVersionError):
+        CardPaymentReviewStore(path).read()
+    with pytest.raises(ValueError):
+        CardPaymentReviewStore(tmp_path / "x.json").record(
+            outflow_fingerprint="o", inflow_fingerprint="i", decision="maybe"
+        )
