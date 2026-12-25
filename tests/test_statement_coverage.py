@@ -419,6 +419,23 @@ def test_hsbc_adapter_text_extracts_period_and_balances():
     assert s.closing == D("4980.00")
 
 
+def test_hsbc_unlabelled_header_and_joined_balance_labels():
+    text = """HSBC UK Bank
+10 December to 9 January 2025 Account summary
+BALANCEBROUGHTFORWARD . 100.00
+BALANCECARRIEDFORWARD 120.00
+BALANCEBROUGHTFORWARD 120.00
+BALANCECARRIEDFORWARD 130.00
+"""
+    result = extract_statement_metadata(text, account_id="example")
+
+    assert result.ok, result.reason
+    assert result.statement.period_start == d("2024-12-10")
+    assert result.statement.period_end == d("2025-01-09")
+    assert result.statement.opening == D("100.00")
+    assert result.statement.closing == D("130.00")
+
+
 def test_hsbc_adapter_tables_supply_balances():
     text = "HSBC UK Bank\nStatement period 1 Aug 2024 to 31 Aug 2024"
     tables = [

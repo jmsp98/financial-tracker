@@ -1,8 +1,7 @@
 """Route resolution for the dashboard shell.
 
-The root path ``/`` is the legacy analytics page (the tab seam in
-``dashboard.py``). It stays mounted in the DOM at all times and is only hidden
-when another route is active, so its callbacks and component ids are preserved.
+The root path ``/`` opens Overview when registered. Legacy analytics stays
+mounted on ``/analytics`` so its callbacks and component ids are preserved.
 
 Every other path is looked up in the ``PageRegistry``. Unknown paths render
 a not-found state.
@@ -39,6 +38,9 @@ def normalise_path(pathname: Optional[str]) -> str:
 def resolve_route(registry: PageRegistry, pathname: Optional[str]) -> RouteMatch:
     path = normalise_path(pathname)
     if path == LEGACY_PATH:
+        overview = registry.by_path("/overview")
+        return RouteMatch("page", overview) if overview else RouteMatch("legacy")
+    if path == "/analytics":
         return RouteMatch("legacy")
     spec = registry.by_path(path)
     if spec is not None:
@@ -47,7 +49,12 @@ def resolve_route(registry: PageRegistry, pathname: Optional[str]) -> RouteMatch
 
 
 def nav_items(registry: PageRegistry) -> List[Tuple[str, str, str]]:
-    """Return (key, label, href) for the primary navigation, legacy first."""
+    """Return (key, label, href) for primary navigation."""
+    if registry.by_path("/overview"):
+        return [
+            *((page.id, page.title, page.path) for page in registry.pages),
+            (LEGACY_KEY, "Legacy analytics", "/analytics"),
+        ]
     items = [(LEGACY_KEY, LEGACY_LABEL, LEGACY_PATH)]
     items.extend((page.id, page.title, page.path) for page in registry.pages)
     return items

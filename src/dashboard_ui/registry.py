@@ -6,7 +6,7 @@ owner only). The shell and this file need no other edits.
 
 ``register_page(registry, spec)`` adds a ``PageSpec`` to a ``PageRegistry``.
 Duplicate ids and duplicate paths are rejected, as is the reserved root path
-``/`` which the shell uses for the legacy analytics page.
+``/`` and ``/analytics`` which the shell manages directly.
 
 ``PageSpec`` fields:
   id                    unique string id
@@ -21,11 +21,16 @@ import importlib
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional
 
-RESERVED_PATHS = frozenset({"/"})
+RESERVED_PATHS = frozenset({"/", "/analytics"})
 RESERVED_IDS = frozenset({"legacy"})  # id of the shell's legacy nav entry
 
 # Explicit list of page module paths. Integration owner only.
-PAGE_MODULES: List[str] = []
+PAGE_MODULES: List[str] = [
+    "src.dashboard_ui.pages.overview",
+    "src.dashboard_ui.pages.spending",
+    "src.dashboard_ui.pages.bills",
+    "src.dashboard_ui.pages.card_payments",
+]
 
 
 class DuplicatePageError(ValueError):
@@ -80,7 +85,7 @@ def register_page(registry: PageRegistry, spec: PageSpec) -> PageSpec:
     return spec
 
 
-def load_page_specs(module_paths: Iterable[str]) -> List[PageSpec]:
+def load_page_specs(module_paths: Iterable[str], *, dashboard=None) -> List[PageSpec]:
     """Import each page module and return its ``PAGE`` descriptor."""
     specs = []
     for module_path in module_paths:
@@ -88,15 +93,19 @@ def load_page_specs(module_paths: Iterable[str]) -> List[PageSpec]:
         spec = getattr(module, "PAGE", None)
         if not isinstance(spec, PageSpec):
             raise TypeError(f"{module_path} must export PAGE = PageSpec(...)")
+        if dashboard is not None and hasattr(module, "bind_dashboard"):
+            spec = module.bind_dashboard(dashboard)
         specs.append(spec)
     return specs
 
 
-def build_registry(module_paths: Optional[Iterable[str]] = None) -> PageRegistry:
+def build_registry(
+    module_paths: Optional[Iterable[str]] = None, *, dashboard=None
+) -> PageRegistry:
     """Build a registry from ``PAGE_MODULES`` (or an explicit list in tests)."""
     if module_paths is None:
         module_paths = PAGE_MODULES
     reg = PageRegistry()
-    for spec in load_page_specs(module_paths):
+    for spec in load_page_specs(module_paths, dashboard=dashboard):
         register_page(reg, spec)
     return reg

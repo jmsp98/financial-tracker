@@ -881,7 +881,11 @@ class FinancialDashboard:
 
             # Look for the most recent categorized data file
             try:
-                files = [f for f in os.listdir(categorized_path) if f.endswith(".json")]
+                files = [
+                    f
+                    for f in os.listdir(categorized_path)
+                    if f.endswith(".json") and not f.startswith(".")
+                ]
                 if files:
                     # Try to find the combined file first
                     if "all_categorized_transactions.json" in files:
@@ -961,8 +965,21 @@ class FinancialDashboard:
         if self.categorized_data:
             logger.info(f"Loaded {len(self.categorized_data)} transactions")
 
-    def reconciled_period(self, start, end):
-        """Report inputs for new pages; the legacy visualisations stay unchanged."""
+    @property
+    def card_payment_store(self):
+        """Local card payment confirm/reject store, under data.categorized."""
+        from pathlib import Path
+        from .card_payment_review import CardPaymentReviewStore
+
+        settings_path = Path(config.get("data.categorized", "./data/categorized"))
+        return CardPaymentReviewStore(settings_path / ".card_payment_review.json")
+
+    def reconciled_period(self, start, end, read_card_payment_decisions=None):
+        """Report inputs for new pages; the legacy visualisations stay unchanged.
+
+        ``read_card_payment_decisions`` is a zero-argument callable returning the
+        decisions to apply (e.g. ``store.read``). Defaults to ``card_payment_store``.
+        """
         from pathlib import Path
         from .finance_reporting import reconcile_imported_period
         from .financial_corrections import CorrectionStore
@@ -971,12 +988,15 @@ class FinancialDashboard:
             raise ValueError("Reconciled reporting currently supports GBP only")
         settings_path = Path(config.get("data.categorized", "./data/categorized"))
         corrections = CorrectionStore(settings_path / ".financial_corrections.json")
+        if read_card_payment_decisions is None:
+            read_card_payment_decisions = self.card_payment_store.read
         return reconcile_imported_period(
             self.categorized_data,
             start=start,
             end=end,
             coverage=self.statement_coverage,
             overrides=corrections.read().corrections,
+            card_payment_decisions=read_card_payment_decisions(),
         )
 
     def _get_account_filter_options(self):
@@ -1051,7 +1071,9 @@ class FinancialDashboard:
         from .dashboard_ui.registry import build_registry
         from .dashboard_ui.shell import install_shell
 
-        install_shell(self.app, build_registry(), self._legacy_layout())
+        install_shell(
+            self.app, build_registry(dashboard=self), self._legacy_layout()
+        )
 
     def _legacy_layout(self):
         """Layout for the legacy analytics page, mounted inside the shell at '/'."""

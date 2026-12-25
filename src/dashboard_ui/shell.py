@@ -28,6 +28,7 @@ ARIA_SYNC_ID = "shell-aria-sync"
 # does not manage are safe to set here.
 ARIA_SYNC_JS = """function(pathname) {
   var path = (pathname || '/').replace(/\\/+$/, '') || '/';
+  if (path === '/' && document.querySelector('.shell-nav a[href="/overview"]')) path = '/overview';
   document.querySelectorAll('.shell-nav a').forEach(function(a) {
     var href = (a.getAttribute('href') || '').replace(/\\/+$/, '') || '/';
     if (href === path) { a.setAttribute('aria-current', 'page'); }
@@ -86,7 +87,9 @@ def build_shell(legacy_layout, registry: PageRegistry):
             html.Header(
                 [
                     html.Div(
-                        dcc.Link(BRAND, href="/", refresh=False, className="shell-brand-link"),
+                        dcc.Link(
+                            BRAND, href="/", refresh=False, className="shell-brand-link"
+                        ),
                         className="shell-brand",
                     ),
                     html.Nav(

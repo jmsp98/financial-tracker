@@ -452,6 +452,26 @@ class TestRenderSyntheticPages:
 # ---------------------------------------------------------------------------
 
 
+def test_default_registry_routes_overview_spending_and_bills(monkeypatch):
+    monkeypatch.setattr(
+        dashboard_module.FinancialDashboard, "load_data", lambda self: None
+    )
+    dashboard = dashboard_module.FinancialDashboard()
+    pages = build_registry(dashboard=dashboard)
+
+    assert routing.resolve_route(pages, "/").spec.id == "overview"
+    assert routing.resolve_route(pages, "/analytics").kind == "legacy"
+    assert {path for _, _, path in routing.nav_items(pages)} == {
+        "/overview",
+        "/spending",
+        "/recurring",
+        "/card-payments",
+        "/analytics",
+    }
+    assert "No account activity found yet" in str(routing.route_outputs(pages, "/")[0])
+    assert dashboard.app.server.test_client().get("/_dash-layout").status_code == 200
+
+
 def test_baseline_integration_shell_pages_and_legacy_render(
     monkeypatch, fake_module, dashboard
 ):
